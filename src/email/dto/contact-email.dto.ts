@@ -33,4 +33,12 @@ export class ContactEmailDto {
   @IsString()
   @IsNotEmpty()
   message: string;
+
+  @ApiProperty({
+    description: 'hCaptcha response token',
+    example: '10000000-aaaa-bbbb-cccc-000000000001',
+  })
+  @IsString()
+  @IsNotEmpty()
+  captchaToken: string;
 }

@@ -19,7 +19,9 @@ import {
 } from '@nestjs/swagger';
 import { Request } from 'express';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { Roles } from '../auth/decorators/roles.decorator';
 import { User } from '../users/entities/user/user.entity';
+import { UserRole } from '../users/entities/user/user.entity';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
 import { CreatePaymentIntentDto } from './dto/payment-intent.dto';
 import { TransactionQueryDto } from './dto/transaction-query.dto';
@@ -61,6 +63,7 @@ export class TransactionController {
   // GET /transaction
   @Get()
   @UseGuards(JwtAuthGuard)
+  @Roles(UserRole.ADMIN)
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({ summary: 'Get all transactions (admin only)' })
   @ApiResponse({
@@ -68,6 +71,7 @@ export class TransactionController {
     description: 'Transactions retrieved successfully',
   })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
   findAll(@Query(ValidationPipe) query: TransactionQueryDto) {
     return this.transactionService.findAll(query);
   }
@@ -159,9 +163,10 @@ export class TransactionController {
     description: 'Transaction retrieved successfully',
   })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
-  findOne(@Param('id') id: string) {
-    return this.transactionService.findOne(id);
+  findOne(@Param('id') id: string, @Req() req: AuthenticatedRequest) {
+    return this.transactionService.findOne(id, req.user.id, req.user.role);
   }
 
   // Update transaction
@@ -175,12 +180,19 @@ export class TransactionController {
     description: 'Transaction updated successfully',
   })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   updateTransaction(
     @Param('id') id: string,
     @Body(ValidationPipe) updateTransactionDto: UpdateTransactionDto,
+    @Req() req: AuthenticatedRequest,
   ) {
-    return this.transactionService.updateTransaction(id, updateTransactionDto);
+    return this.transactionService.updateTransaction(
+      id,
+      updateTransactionDto,
+      req.user.id,
+      req.user.role,
+    );
   }
 
   // Cancel transaction

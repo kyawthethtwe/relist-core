@@ -9,7 +9,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, In, Repository, LessThan } from 'typeorm';
 import { Product } from '../products/entities/product.entity';
-import { User } from '../users/entities/user/user.entity';
+import { User, UserRole } from '../users/entities/user/user.entity';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
 import { CreatePaymentIntentDto } from './dto/payment-intent.dto';
 import { TransactionQueryDto } from './dto/transaction-query.dto';
@@ -232,7 +232,11 @@ export class TransactionService {
     };
   }
 
-  async findOne(id: string): Promise<Transaction> {
+  async findOne(
+    id: string,
+    requesterId?: string,
+    requesterRole?: UserRole,
+  ): Promise<Transaction> {
     const transaction = await this.transactionRepository.findOne({
       where: { id },
       relations: [
@@ -246,6 +250,16 @@ export class TransactionService {
 
     if (!transaction) {
       throw new NotFoundException('Transaction not found');
+    }
+    // Authorization: Only buyer, sellers involved, or admin can access
+    if (
+      requesterId &&
+      requesterRole !== UserRole.ADMIN &&
+      !this.isTransactionOwner(transaction, requesterId)
+    ) {
+      throw new ForbiddenException(
+        'You do not have permission to access this transaction',
+      );
     }
 
     return transaction;
@@ -279,8 +293,10 @@ export class TransactionService {
   async updateTransaction(
     id: string,
     updateTransactionDto: UpdateTransactionDto,
+    requesterId?: string,
+    requesterRole?: UserRole,
   ): Promise<Transaction> {
-    const transaction = await this.findOne(id);
+    const transaction = await this.findOne(id, requesterId, requesterRole);
 
     // Validate status transitions
     if (updateTransactionDto.status) {
@@ -292,6 +308,17 @@ export class TransactionService {
 
     await this.transactionRepository.update(id, updateTransactionDto);
     return this.findOne(id);
+  }
+
+  private isTransactionOwner(
+    transaction: Transaction,
+    requesterId: string,
+  ): boolean {
+    if (transaction.buyerId === requesterId) {
+      return true;
+    }
+
+    return transaction.items?.some((item) => item.sellerId === requesterId);
   }
 
   async cancelTransaction(

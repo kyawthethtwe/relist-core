@@ -8,6 +8,7 @@ import { AuthModule } from './auth/auth.module';
 import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
 import { RolesGuard } from './auth/guards/roles.guard';
 import { CategoryModule } from './category/category.module';
+import stripeConfig from './config/stripe.config';
 import dataSource from './config/typeorm.config';
 import { ProductsModule } from './products/products.module';
 import { TransactionModule } from './transaction/transaction.module';
@@ -24,6 +25,7 @@ import { ScheduleModule } from '@nestjs/schedule';
     TypeOrmModule.forFeature([User]),
     ConfigModule.forRoot({
       isGlobal: true,
+      load: [stripeConfig],
     }),
     ScheduleModule.forRoot(),
     TypeOrmModule.forRoot(dataSource.options),

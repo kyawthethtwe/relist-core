@@ -5,9 +5,12 @@ import { ProductSearchDto } from '../dto/product-search.dto';
 import { Product } from '../entities/product.entity';
 import { ProductListResponse } from '../interfaces/product-filter.interface';
 
+type SellerStatistics = Record<string, unknown>;
+
 @Injectable()
 export class ProductCacheService {
   private readonly logger = new Logger(ProductCacheService.name);
+  private readonly cacheKeyRegistry = new Set<string>();
 
   // Cache TTL in seconds
   private readonly CACHE_TTL = {
@@ -46,6 +49,7 @@ export class ProductCacheService {
       products,
       this.CACHE_TTL.FEATURED_PRODUCTS,
     );
+    this.trackKey(key);
     this.logger.debug(`Cached featured products: ${key}`);
   }
 
@@ -67,6 +71,7 @@ export class ProductCacheService {
   async cacheProduct(product: Product): Promise<void> {
     const key = `${this.CACHE_KEYS.PRODUCT}:${product.id}`;
     await this.cacheManager.set(key, product, this.CACHE_TTL.PRODUCT_DETAILS);
+    this.trackKey(key);
     this.logger.debug(`Cached product: ${key}`);
   }
 
@@ -91,6 +96,7 @@ export class ProductCacheService {
   ): Promise<void> {
     const key = this.generateSearchKey(searchDto);
     await this.cacheManager.set(key, results, this.CACHE_TTL.SEARCH_RESULTS);
+    this.trackKey(key);
     this.logger.debug(`Cached search results: ${key}`);
 
     // Track popular searches
@@ -126,6 +132,7 @@ export class ProductCacheService {
       products,
       this.CACHE_TTL.CATEGORY_PRODUCTS,
     );
+    this.trackKey(key);
     this.logger.debug(`Cached category products: ${key}`);
   }
 
@@ -154,6 +161,7 @@ export class ProductCacheService {
   ): Promise<void> {
     const key = `${this.CACHE_KEYS.SELLER}:${sellerId}`;
     await this.cacheManager.set(key, products, this.CACHE_TTL.SELLER_PRODUCTS);
+    this.trackKey(key);
     this.logger.debug(`Cached seller products: ${key}`);
   }
 
@@ -172,18 +180,24 @@ export class ProductCacheService {
   /**
    * Cache seller statistics
    */
-  async cacheSellerStatistics(sellerId: string, stats: any): Promise<void> {
+  async cacheSellerStatistics(
+    sellerId: string,
+    stats: SellerStatistics,
+  ): Promise<void> {
     const key = `${this.CACHE_KEYS.STATS}:seller:${sellerId}`;
     await this.cacheManager.set(key, stats, this.CACHE_TTL.STATISTICS);
+    this.trackKey(key);
     this.logger.debug(`Cached seller statistics: ${key}`);
   }
 
   /**
    * Get cached seller statistics
    */
-  async getCachedSellerStatistics(sellerId: string): Promise<any | null> {
+  async getCachedSellerStatistics(
+    sellerId: string,
+  ): Promise<SellerStatistics | null> {
     const key = `${this.CACHE_KEYS.STATS}:seller:${sellerId}`;
-    const cached = await this.cacheManager.get(key);
+    const cached = await this.cacheManager.get<SellerStatistics>(key);
     if (cached) {
       this.logger.debug(`Cache hit for seller statistics: ${key}`);
     }
@@ -222,6 +236,7 @@ export class ProductCacheService {
           await this.deleteByPattern(keyPattern);
         } else {
           await this.cacheManager.del(keyPattern);
+          this.removeTrackedKey(keyPattern);
         }
       } catch (error) {
         this.logger.warn(`Failed to delete cache key ${keyPattern}:`, error);
@@ -277,29 +292,35 @@ export class ProductCacheService {
   /**
    * Get cache statistics
    */
-  async getCacheStatistics(): Promise<any> {
+  getCacheStatistics(): Promise<{
+    hitRate: string;
+    missRate: string;
+    keyCount: number;
+    memoryUsage: string;
+    timestamp: Date;
+  } | null> {
     try {
       // This would depend on the cache implementation
       // For Redis, you could use Redis commands
       // For in-memory cache, you might need to implement tracking
 
-      return {
+      return Promise.resolve({
         hitRate: 'N/A', // Would need to implement hit rate tracking
         missRate: 'N/A',
-        keyCount: 'N/A',
+        keyCount: this.cacheKeyRegistry.size,
         memoryUsage: 'N/A',
         timestamp: new Date(),
-      };
+      });
     } catch (error) {
       this.logger.error('Failed to get cache statistics:', error);
-      return null;
+      return Promise.resolve(null);
     }
   }
 
   /**
    * Warm up cache with popular data
    */
-  async warmUpCache(): Promise<void> {
+  warmUpCache(): Promise<void> {
     try {
       this.logger.log('Starting cache warm-up...');
 
@@ -307,8 +328,10 @@ export class ProductCacheService {
       // For now, we'll just log the intention
 
       this.logger.log('Cache warm-up completed');
+      return Promise.resolve();
     } catch (error) {
       this.logger.error('Cache warm-up failed:', error);
+      return Promise.resolve();
     }
   }
 
@@ -356,6 +379,7 @@ export class ProductCacheService {
         existing,
         this.CACHE_TTL.POPULAR_SEARCHES,
       );
+      this.trackKey(key);
     } catch (error) {
       this.logger.warn('Failed to track popular search:', error);
     }
@@ -365,15 +389,38 @@ export class ProductCacheService {
    * Delete cache keys by pattern (implementation depends on cache store)
    */
   private async deleteByPattern(pattern: string): Promise<void> {
-    // This is a simplified implementation
-    // In a real Redis implementation, you would use SCAN + DEL
-    // For in-memory cache, you might need to track keys separately
-
     try {
-      // For now, just log the intention
-      this.logger.debug(`Would delete cache keys matching pattern: ${pattern}`);
+      const escapedPattern = pattern
+        .split('*')
+        .map((part) => this.escapeRegex(part))
+        .join('.*');
+      const regex = new RegExp(`^${escapedPattern}$`);
+      const keysToDelete = Array.from(this.cacheKeyRegistry).filter((key) =>
+        regex.test(key),
+      );
+
+      for (const key of keysToDelete) {
+        await this.cacheManager.del(key);
+        this.removeTrackedKey(key);
+      }
+
+      this.logger.debug(
+        `Deleted ${keysToDelete.length} cache keys matching pattern: ${pattern}`,
+      );
     } catch (error) {
       this.logger.warn(`Failed to delete cache pattern ${pattern}:`, error);
     }
+  }
+
+  private trackKey(key: string): void {
+    this.cacheKeyRegistry.add(key);
+  }
+
+  private removeTrackedKey(key: string): void {
+    this.cacheKeyRegistry.delete(key);
+  }
+
+  private escapeRegex(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
 }

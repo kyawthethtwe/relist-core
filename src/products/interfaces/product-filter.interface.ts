@@ -14,13 +14,14 @@ export interface ProductFilterOptions {
   limit?: number;
   search?: string;
   categoryId?: string;
+  categorySlug?: string;
   condition?: ProductCondition;
   minPrice?: number;
   maxPrice?: number;
   location?: string;
   sellerId?: string;
   status?: ProductStatus;
-  sortBy?: 'price' | 'createdAt' | 'viewCount';
+  sortBy?: 'price' | 'createdAt' | 'viewCount' | 'relevance';
   sortOrder?: 'ASC' | 'DESC';
   includeImages?: boolean;
   favorited?: boolean;

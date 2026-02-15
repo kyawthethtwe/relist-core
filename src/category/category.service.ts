@@ -20,8 +20,13 @@ export class CategoryService {
     createCategoryDto: CreateCategoryDto,
     imageFile?: Express.Multer.File,
   ): Promise<Category> {
+    const slug = await this.generateUniqueSlug(createCategoryDto.name);
+
     // Create and save the category first
-    const category = this.categoryRepository.create(createCategoryDto);
+    const category = this.categoryRepository.create({
+      ...createCategoryDto,
+      slug,
+    });
     const savedCategory = await this.categoryRepository.save(category);
 
     // If image is provided, upload it
@@ -46,8 +51,11 @@ export class CategoryService {
   // find all categories
   async findAll(): Promise<Category[]> {
     const categories = await this.categoryRepository.find();
+    const normalizedCategories = await Promise.all(
+      categories.map((category) => this.ensureSlug(category)),
+    );
     const categoriesWithImages = await Promise.all(
-      categories.map(async (category) => {
+      normalizedCategories.map(async (category) => {
         const images = await this.imagesService.findByEntity(
           category.id,
           'category',
@@ -63,16 +71,19 @@ export class CategoryService {
 
   // find a category by ID
   async findOne(id: number | string): Promise<Category> {
+    const lookupValue = id.toString();
     const category = await this.categoryRepository.findOne({
-      where: { id: id.toString() },
+      where: this.isUuid(lookupValue)
+        ? { id: lookupValue }
+        : { slug: lookupValue },
       relations: ['products'],
     });
 
     if (!category) {
-      throw new NotFoundException(`Category with ID "${id}" not found`);
+      throw new NotFoundException(`Category "${id}" not found`);
     }
 
-    return category;
+    return this.ensureSlug(category);
   }
 
   // update a category by ID
@@ -81,11 +92,16 @@ export class CategoryService {
     updateCategoryDto: UpdateCategoryDto,
   ): Promise<Category> {
     const category = await this.findOne(id);
+    let nextSlug = category.slug;
+    if (updateCategoryDto.name && updateCategoryDto.name !== category.name) {
+      nextSlug = await this.generateUniqueSlug(updateCategoryDto.name, category.id);
+    }
 
     // Update properties from DTO
     Object.assign(category, {
       ...updateCategoryDto,
       id: category.id,
+      slug: nextSlug,
     });
 
     return this.categoryRepository.save(category);
@@ -141,6 +157,59 @@ export class CategoryService {
   async getImages(categoryId: string) {
     const category = await this.findOne(categoryId);
     return this.imagesService.findByEntity(category.id, 'category');
+  }
+
+  private toSlug(value: string): string {
+    const slug = value
+      .toLowerCase()
+      .trim()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return slug || 'category';
+  }
+
+  private async generateUniqueSlug(
+    categoryName: string,
+    excludeId?: string,
+  ): Promise<string> {
+    const baseSlug = this.toSlug(categoryName);
+    let candidate = baseSlug;
+    let suffix = 2;
+
+    while (await this.isSlugTaken(candidate, excludeId)) {
+      candidate = `${baseSlug}-${suffix}`;
+      suffix += 1;
+    }
+
+    return candidate;
+  }
+
+  private async isSlugTaken(slug: string, excludeId?: string): Promise<boolean> {
+    const queryBuilder = this.categoryRepository
+      .createQueryBuilder('category')
+      .where('category.slug = :slug', { slug });
+
+    if (excludeId) {
+      queryBuilder.andWhere('category.id != :excludeId', { excludeId });
+    }
+
+    const count = await queryBuilder.getCount();
+    return count > 0;
+  }
+
+  private async ensureSlug(category: Category): Promise<Category> {
+    if (category.slug) {
+      return category;
+    }
+
+    category.slug = await this.generateUniqueSlug(category.name, category.id);
+    return this.categoryRepository.save(category);
+  }
+
+  private isUuid(value: string): boolean {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      value,
+    );
   }
 
   // Delete an image from a category

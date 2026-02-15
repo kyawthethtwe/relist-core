@@ -34,6 +34,10 @@ export class ProductQueryDto {
   categoryId?: string;
 
   @IsOptional()
+  @IsString()
+  categorySlug?: string;
+
+  @IsOptional()
   @IsEnum(ProductCondition)
   condition?: ProductCondition;
 
@@ -62,8 +66,8 @@ export class ProductQueryDto {
   status?: ProductStatus = ProductStatus.ACTIVE;
 
   @IsOptional()
-  @IsEnum(['price', 'createdAt', 'viewCount'])
-  sortBy?: 'price' | 'createdAt' | 'viewCount' = 'createdAt';
+  @IsEnum(['price', 'createdAt', 'viewCount', 'relevance'])
+  sortBy?: 'price' | 'createdAt' | 'viewCount' | 'relevance' = 'createdAt';
 
   @IsOptional()
   @IsEnum(['ASC', 'DESC'])

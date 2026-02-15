@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Image, ImageType } from 'src/images/entities/image.entity';
-import { In, Repository } from 'typeorm';
+import { Brackets, In, Repository } from 'typeorm';
 import { CategoryService } from '../category/category.service';
 import { ImagesService } from '../images/images.service';
 import { CreateProductDto } from './dto/create-product.dto';
@@ -98,6 +98,7 @@ export class ProductsService {
       limit = 20,
       search,
       categoryId,
+      categorySlug,
       condition,
       minPrice,
       maxPrice,
@@ -120,11 +121,44 @@ export class ProductsService {
       .andWhere('product.quantity > 0');
 
     // Add filters
-    if (search) {
-      query.andWhere('product.title ILIKE :search', { search: `%${search}%` });
+    if (search?.trim()) {
+      const normalizedSearch = search.trim();
+      const searchPattern = `%${normalizedSearch}%`;
+
+      query.andWhere(
+        new Brackets((qb) => {
+          qb.where('product.title ILIKE :searchPattern', {
+            searchPattern,
+          })
+            .orWhere('product.description ILIKE :searchPattern', {
+              searchPattern,
+            })
+            .orWhere('product.brand ILIKE :searchPattern', { searchPattern })
+            .orWhere('category.name ILIKE :searchPattern', { searchPattern });
+        }),
+      );
+
+      if (sortBy === 'relevance') {
+        query.addSelect(
+          `
+          CASE
+            WHEN product.title ILIKE :titlePrefix THEN 4
+            WHEN category.name ILIKE :titlePrefix THEN 3
+            WHEN product.brand ILIKE :titlePrefix THEN 2
+            WHEN product.description ILIKE :searchPattern THEN 1
+            ELSE 0
+          END
+        `,
+          'relevance_score',
+        );
+        query.setParameter('titlePrefix', `${normalizedSearch}%`);
+      }
     }
     if (categoryId) {
       query.andWhere('product.categoryId = :categoryId', { categoryId });
+    }
+    if (categorySlug) {
+      query.andWhere('category.slug = :categorySlug', { categorySlug });
     }
     if (condition) {
       query.andWhere('product.condition = :condition', { condition });
@@ -157,7 +191,15 @@ export class ProductsService {
     }
 
     // Apply sorting and pagination
-    query.orderBy(`product.${sortBy}`, sortOrder).skip(skip).take(limit);
+    if (sortBy === 'relevance' && search) {
+      query.orderBy('relevance_score', 'DESC');
+      query.addOrderBy('product.createdAt', 'DESC');
+    } else {
+      const effectiveSortBy = sortBy === 'relevance' ? 'createdAt' : sortBy;
+      query.orderBy(`product.${effectiveSortBy}`, sortOrder);
+    }
+
+    query.skip(skip).take(limit);
 
     const [products, total] = await query.getManyAndCount();
 

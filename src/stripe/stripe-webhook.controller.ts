@@ -1,11 +1,14 @@
 import {
   BadRequestException,
-  Body,
   Controller,
   Headers,
   Post,
+  RawBodyRequest,
+  Req,
 } from '@nestjs/common';
+import { Request } from 'express';
 import Stripe from 'stripe';
+import { Public } from 'src/auth/decorators/public.decorator';
 import { TransactionService } from '../transaction/transaction.service';
 import { StripeService } from './stripe.service';
 
@@ -16,12 +19,21 @@ export class StripeWebhookController {
     private transactionService: TransactionService,
   ) {}
 
+  @Public()
   @Post()
   async handleWebhook(
-    @Body() rawBody: Buffer,
+    @Req() req: RawBodyRequest<Request>,
     @Headers('stripe-signature') signature: string,
   ) {
     try {
+      const rawBody = req.rawBody;
+      if (!rawBody) {
+        throw new BadRequestException('Missing raw body for webhook');
+      }
+      if (!signature) {
+        throw new BadRequestException('Missing Stripe signature header');
+      }
+
       const event = this.stripeService.constructWebhookEvent({
         payload: rawBody,
         signature,

@@ -3,7 +3,7 @@ import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { rawBody: true });
 
   const config = new DocumentBuilder()
     .setTitle('Second-Hand E-commerce API')
@@ -40,8 +40,18 @@ async function bootstrap() {
     }),
   );
 
-  // Enable CORS for frontend
-  app.enableCors();
+  const appUrl = process.env.APP_URL;
+  const allowedOrigins = appUrl
+    ? appUrl
+        .split(',')
+        .map((origin) => origin.trim())
+        .filter(Boolean)
+    : true;
+
+  app.enableCors({
+    origin: allowedOrigins,
+    credentials: true,
+  });
 
   await app.listen(process.env.PORT ?? 3000);
 }

@@ -5,7 +5,9 @@ import {
   HttpCode,
   HttpStatus,
   Post,
+  Res,
   Req,
+  UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -14,7 +16,8 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { Request } from 'express';
+import { ConfigService } from '@nestjs/config';
+import { Request, Response, CookieOptions } from 'express';
 import { User } from '../users/entities/user/user.entity';
 import { AuthService } from './auth.service';
 import { Public } from './decorators/public.decorator';
@@ -33,7 +36,10 @@ interface RequestWithUser extends Request {
 @ApiTags('Authentication')
 @Controller('auth')
 export class AuthController {
-  constructor(private authService: AuthService) {}
+  constructor(
+    private authService: AuthService,
+    private configService: ConfigService,
+  ) {}
 
   @Public()
   @UseGuards(LocalAuthGuard)
@@ -42,10 +48,16 @@ export class AuthController {
   @ApiResponse({ status: 200, description: 'Login successful' })
   @ApiResponse({ status: 401, description: 'Invalid credentials' })
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  async login(@Req() req: RequestWithUser, @Body() loginDto: LoginDto) {
+  async login(
+    @Req() req: RequestWithUser,
+    @Body() loginDto: LoginDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
     // loginDto is used for Swagger documentation
     // Actual validation happens in LocalAuthGuard/LocalStrategy
-    return this.authService.login(req.user);
+    const result = await this.authService.login(req.user);
+    this.setAuthCookies(res, result.access_token, result.refresh_token);
+    return { user: result.user };
   }
 
   @Public()
@@ -54,12 +66,17 @@ export class AuthController {
   @ApiResponse({ status: 201, description: 'User registered successfully' })
   @ApiResponse({ status: 409, description: 'User already exists' })
   @ApiResponse({ status: 400, description: 'Invalid input data' })
-  async register(@Body() registerDto: RegisterDto) {
-    return this.authService.register(
+  async register(
+    @Body() registerDto: RegisterDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.authService.register(
       registerDto.email,
       registerDto.password,
       registerDto.name,
     );
+    this.setAuthCookies(res, result.access_token, result.refresh_token);
+    return { user: result.user };
   }
 
   @Public()
@@ -67,8 +84,22 @@ export class AuthController {
   @ApiOperation({ summary: 'Refresh access token' })
   @ApiResponse({ status: 200, description: 'Token refreshed successfully' })
   @ApiResponse({ status: 401, description: 'Invalid refresh token' })
-  async refreshToken(@Body() refreshTokenDto: RefreshTokenDto) {
-    return this.authService.refreshToken(refreshTokenDto.refresh_token);
+  async refreshToken(
+    @Req() req: Request,
+    @Body() refreshTokenDto: RefreshTokenDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const refreshToken =
+      refreshTokenDto.refresh_token ||
+      this.getCookieFromHeader(req, 'refresh_token');
+
+    if (!refreshToken) {
+      throw new UnauthorizedException('Refresh token is required');
+    }
+
+    const result = await this.authService.refreshToken(refreshToken);
+    this.setAccessTokenCookie(res, result.access_token);
+    return { message: 'Token refreshed' };
   }
 
   @UseGuards(JwtAuthGuard)
@@ -78,7 +109,11 @@ export class AuthController {
   @ApiOperation({ summary: 'User logout' })
   @ApiResponse({ status: 200, description: 'Logout successful' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
-  async logout(@Req() req: RequestWithUser) {
+  async logout(
+    @Req() req: RequestWithUser,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    this.clearAuthCookies(res);
     return this.authService.logout(req.user.id);
   }
 
@@ -121,5 +156,83 @@ export class AuthController {
       resetPasswordDto.newPassword,
     );
     return { message: 'Password has been reset successfully' };
+  }
+
+  private setAuthCookies(
+    res: Response,
+    accessToken: string,
+    refreshToken: string,
+  ): void {
+    this.setAccessTokenCookie(res, accessToken);
+    this.setRefreshTokenCookie(res, refreshToken);
+  }
+
+  private setAccessTokenCookie(res: Response, token: string): void {
+    const maxAge = this.getDurationMs(
+      this.configService.get<string>('JWT_EXPIRES_IN'),
+      15 * 60 * 1000,
+    );
+    res.cookie('access_token', token, this.getCookieOptions(maxAge));
+  }
+
+  private setRefreshTokenCookie(res: Response, token: string): void {
+    const maxAge = this.getDurationMs(
+      this.configService.get<string>('REFRESH_TOKEN_EXPIRES_IN'),
+      7 * 24 * 60 * 60 * 1000,
+    );
+    res.cookie('refresh_token', token, this.getCookieOptions(maxAge));
+  }
+
+  private clearAuthCookies(res: Response): void {
+    res.clearCookie('access_token', this.getCookieOptions(0));
+    res.clearCookie('refresh_token', this.getCookieOptions(0));
+  }
+
+  private getCookieOptions(maxAge: number): CookieOptions {
+    return {
+      httpOnly: true,
+      secure: this.configService.get('NODE_ENV') === 'production',
+      sameSite: 'lax',
+      path: '/',
+      maxAge,
+    };
+  }
+
+  private getDurationMs(value: string | undefined, fallback: number): number {
+    if (!value) return fallback;
+
+    const directMs = Number(value);
+    if (!Number.isNaN(directMs) && directMs > 0) {
+      return directMs * 1000;
+    }
+
+    const match = /^(\d+)\s*([smhd])$/i.exec(value.trim());
+    if (!match) return fallback;
+
+    const amount = Number(match[1]);
+    const unit = match[2].toLowerCase();
+    const multipliers: Record<string, number> = {
+      s: 1000,
+      m: 60_000,
+      h: 3_600_000,
+      d: 86_400_000,
+    };
+
+    return amount * (multipliers[unit] || 1);
+  }
+
+  private getCookieFromHeader(req: Request, cookieName: string): string | null {
+    const rawCookie = req.headers.cookie;
+    if (!rawCookie) return null;
+
+    const cookies = rawCookie.split(';');
+    for (const cookie of cookies) {
+      const [name, ...valueParts] = cookie.trim().split('=');
+      if (name === cookieName) {
+        return decodeURIComponent(valueParts.join('='));
+      }
+    }
+
+    return null;
   }
 }

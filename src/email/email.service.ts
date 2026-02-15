@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as sgMail from '@sendgrid/mail';
 import { SendEmailDto } from './dto/send-email.dto';
@@ -69,6 +69,46 @@ export class EmailService {
     } catch (error) {
       console.error('Error sending email:', error);
       throw error;
+    }
+  }
+
+  async verifyCaptchaToken(
+    captchaToken: string,
+    remoteIp?: string,
+  ): Promise<void> {
+    const secret = this.configService.get<string>('HCAPTCHA_SECRET_KEY');
+    if (!secret) {
+      throw new BadRequestException('Captcha verification is not configured');
+    }
+
+    const payload = new URLSearchParams({
+      secret,
+      response: captchaToken,
+    });
+
+    if (remoteIp) {
+      payload.append('remoteip', remoteIp);
+    }
+
+    const response = await fetch('https://hcaptcha.com/siteverify', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: payload.toString(),
+    });
+
+    if (!response.ok) {
+      throw new BadRequestException('Captcha verification failed');
+    }
+
+    const result = (await response.json()) as {
+      success: boolean;
+      'error-codes'?: string[];
+    };
+
+    if (!result.success) {
+      throw new BadRequestException('Captcha verification failed');
     }
   }
 }
