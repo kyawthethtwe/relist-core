@@ -19,13 +19,6 @@ export class CreateTransactionItemDto {
   quantity: number;
 
   @ApiProperty({
-    description: 'Unit price of the product at time of purchase',
-    example: 299.99,
-  })
-  @IsInt() // or @IsNumber() if you want to allow decimals
-  unitPrice: number; // This will be fetched from product, but can be overridden
-
-  @ApiProperty({
     description: 'Any special notes for this item',
     example: 'Please pack carefully',
     required: false,

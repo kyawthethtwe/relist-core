@@ -173,8 +173,9 @@ export class TransactionController {
   // PATCH /transaction/:id
   @Patch(':id')
   @UseGuards(JwtAuthGuard)
+  @Roles(UserRole.ADMIN)
   @ApiBearerAuth('JWT-auth')
-  @ApiOperation({ summary: 'Update transaction' })
+  @ApiOperation({ summary: 'Update transaction (admin only)' })
   @ApiResponse({
     status: 200,
     description: 'Transaction updated successfully',
@@ -252,11 +253,16 @@ export class TransactionController {
     description: 'Payment intent created successfully',
   })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   createPaymentIntent(
     @Body(ValidationPipe) createPaymentIntentDto: CreatePaymentIntentDto,
+    @Req() req: AuthenticatedRequest,
   ) {
-    return this.transactionService.createPaymentIntent(createPaymentIntentDto);
+    return this.transactionService.createPaymentIntent(
+      createPaymentIntentDto,
+      req.user.id,
+    );
   }
 
   // POST /transaction/confirm-payment/:transactionId
@@ -269,15 +275,18 @@ export class TransactionController {
     description: 'Payment confirmed successfully',
   })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   confirmPayment(
     @Param('transactionId') transactionId: string,
     @Body('paymentIntentId') paymentIntentId: string,
+    @Req() req: AuthenticatedRequest,
     // @Body('paymentMetadata') paymentMetadata?: any,
   ) {
     return this.transactionService.confirmPayment(
       transactionId,
       paymentIntentId,
+      req.user.id,
       // paymentMetadata,
     );
   }

@@ -61,7 +61,7 @@ export class StripeWebhookController {
   private async handlePaymentSucceeded(paymentIntent: Stripe.PaymentIntent) {
     const transactionId = paymentIntent.metadata.transactionId;
     if (transactionId) {
-      await this.transactionService.confirmPayment(
+      await this.transactionService.confirmPaymentFromWebhook(
         transactionId,
         paymentIntent.id,
       );

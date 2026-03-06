@@ -123,7 +123,7 @@ export class TransactionService {
             `Product ${itemDto.productId} not found`,
           );
         }
-        const unitPrice = itemDto.unitPrice || product.price;
+        const unitPrice = product.price;
 
         const transactionItem = this.transactionItemRepository.create({
           transactionId: savedTransaction.id,
@@ -300,6 +300,21 @@ export class TransactionService {
 
     // Validate status transitions
     if (updateTransactionDto.status) {
+      if (updateTransactionDto.status === TransactionStatus.PAID) {
+        throw new BadRequestException(
+          'PAID status is managed by payment confirmation flow',
+        );
+      }
+      if (updateTransactionDto.status === TransactionStatus.CANCELLED) {
+        throw new BadRequestException(
+          'CANCELLED status is managed by cancel transaction flow',
+        );
+      }
+      if (updateTransactionDto.status === TransactionStatus.EXPIRED) {
+        throw new BadRequestException(
+          'EXPIRED status is managed by scheduled expiration flow',
+        );
+      }
       this.validateStatusTransition(
         transaction.status,
         updateTransactionDto.status,
@@ -345,16 +360,78 @@ export class TransactionService {
       );
     }
 
+    const isPaidCancellation = transaction.status === TransactionStatus.PAID;
+    let updatedPaymentMetadata: string | undefined;
+
+    if (isPaidCancellation) {
+      if (!transaction.paymentIntentId) {
+        throw new BadRequestException(
+          'Cannot cancel a paid transaction without payment intent ID',
+        );
+      }
+
+      try {
+        const refundAmountInCents = Math.round(transaction.totalAmount * 100);
+        const refund = await this.stripeService.createRefund({
+          paymentId: transaction.paymentIntentId,
+          amount: refundAmountInCents > 0 ? refundAmountInCents : undefined,
+          reason: 'requested_by_customer',
+        });
+
+        let existingPaymentMetadata: Record<string, unknown> = {};
+        if (transaction.paymentMetadata) {
+          try {
+            const parsed = JSON.parse(transaction.paymentMetadata);
+            if (parsed && typeof parsed === 'object') {
+              existingPaymentMetadata = parsed as Record<string, unknown>;
+            }
+          } catch {
+            existingPaymentMetadata = {};
+          }
+        }
+
+        updatedPaymentMetadata = JSON.stringify({
+          ...existingPaymentMetadata,
+          refund: {
+            id: refund.id,
+            amount: refund.amount,
+            status: refund.status,
+            reason: refund.reason ?? 'requested_by_customer',
+            refundedAt: new Date().toISOString(),
+          },
+        });
+      } catch (error: unknown) {
+        throw new BadRequestException(
+          `Refund failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        );
+      }
+    }
+
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
     try {
-      // 1. Cancel transaction
-      await queryRunner.manager.update(Transaction, id, {
-        status: TransactionStatus.CANCELLED,
-        cancellationReason: reason,
-      });
+      // 1. Cancel/refund transaction with atomic status guard
+      const updateResult = await queryRunner.manager.update(
+        Transaction,
+        { id, status: transaction.status },
+        {
+          status: isPaidCancellation
+            ? TransactionStatus.REFUNDED
+            : TransactionStatus.CANCELLED,
+          cancellationReason: reason,
+          ...(updatedPaymentMetadata
+            ? { paymentMetadata: updatedPaymentMetadata }
+            : {}),
+        },
+      );
+
+      if (!updateResult.affected) {
+        throw new BadRequestException(
+          'Transaction is no longer cancellable in its current state',
+        );
+      }
 
       // 2. Cancel all items
       await queryRunner.manager.update(
@@ -488,11 +565,13 @@ export class TransactionService {
   // Create a payment intent for a transaction
   async createPaymentIntent(
     createPaymentIntentDto: CreatePaymentIntentDto,
+    requesterId: string,
   ): Promise<{ clientSecret: string | null; transactionId: string }> {
     // Find the transaction
     const transaction = await this.findOne(
       createPaymentIntentDto.transactionId,
     );
+    this.validateBuyerPaymentAccess(transaction, requesterId);
 
     // Check if transaction is pending
     if (transaction.status !== TransactionStatus.PENDING) {
@@ -550,10 +629,37 @@ export class TransactionService {
   async confirmPayment(
     transactionId: string,
     paymentIntentId: string,
+    requesterId: string,
     // paymentMetadata?: any,
   ): Promise<Transaction> {
     // Find the transaction
     const transaction = await this.findOne(transactionId);
+    this.validateBuyerPaymentAccess(transaction, requesterId);
+
+    return this.finalizePayment(transaction, paymentIntentId);
+  }
+
+  // Confirm payment from trusted Stripe webhook
+  async confirmPaymentFromWebhook(
+    transactionId: string,
+    paymentIntentId: string,
+    // paymentMetadata?: any,
+  ): Promise<Transaction> {
+    // Find the transaction
+    const transaction = await this.findOne(transactionId);
+
+    return this.finalizePayment(transaction, paymentIntentId);
+  }
+
+  private async finalizePayment(
+    transaction: Transaction,
+    paymentIntentId: string,
+  ): Promise<Transaction> {
+    if (transaction.status !== TransactionStatus.PENDING) {
+      throw new BadRequestException(
+        'Transaction is not in pending state for payment confirmation',
+      );
+    }
 
     // Check if the payment intent ID matches
     if (transaction.paymentIntentId !== paymentIntentId) {
@@ -569,25 +675,59 @@ export class TransactionService {
       throw new BadRequestException('Payment not successful');
     }
 
-    // Update the transaction status
-    await this.transactionRepository.update(transactionId, {
-      status: TransactionStatus.PAID,
-      paymentMetadata: JSON.stringify({
-        id: paymentIntent.id,
-        amount: paymentIntent.amount,
-        status: paymentIntent.status,
-        chargeId: paymentIntent.latest_charge,
-        paidAt: new Date().toISOString(),
-      }),
-    });
+    const queryRunner = this.dataSource.createQueryRunner();
+    await queryRunner.connect();
+    await queryRunner.startTransaction();
 
-    // Update all items to paid status
-    await this.transactionItemRepository.update(
-      { transactionId },
-      { status: ItemStatus.PAID },
-    );
+    try {
+      // Atomically transition from pending -> paid.
+      // If this affects 0 rows, another flow (e.g. expiration) already changed it.
+      const updateResult = await queryRunner.manager.update(
+        Transaction,
+        { id: transaction.id, status: TransactionStatus.PENDING },
+        {
+          status: TransactionStatus.PAID,
+          paymentMetadata: JSON.stringify({
+            id: paymentIntent.id,
+            amount: paymentIntent.amount,
+            status: paymentIntent.status,
+            chargeId: paymentIntent.latest_charge,
+            paidAt: new Date().toISOString(),
+          }),
+        },
+      );
 
-    return this.findOne(transactionId);
+      if (!updateResult.affected) {
+        throw new BadRequestException(
+          'Transaction is no longer pending and cannot be paid',
+        );
+      }
+
+      await queryRunner.manager.update(
+        TransactionItem,
+        { transactionId: transaction.id, status: ItemStatus.PENDING },
+        { status: ItemStatus.PAID },
+      );
+
+      await queryRunner.commitTransaction();
+      return this.findOne(transaction.id);
+    } catch (error) {
+      await queryRunner.rollbackTransaction();
+      throw error;
+    } finally {
+      await queryRunner.release();
+    }
+  }
+
+  private validateBuyerPaymentAccess(
+    transaction: Transaction,
+    requesterId: string,
+  ): void {
+    if (transaction.buyerId !== requesterId) {
+      throw new ForbiddenException(
+        'Only the buyer can perform payment operations for this transaction',
+      );
+    }
   }
 
   // HELPER METHODS
@@ -780,6 +920,25 @@ export class TransactionService {
       });
 
       for (const transaction of expiredTransactions) {
+        // Atomically transition pending -> expired first.
+        // If it affects 0 rows, the transaction was already paid/cancelled/expired.
+        const expireResult = await queryRunner.manager.update(
+          Transaction,
+          {
+            id: transaction.id,
+            status: TransactionStatus.PENDING,
+            expiresAt: LessThan(new Date()),
+          },
+          {
+            status: TransactionStatus.EXPIRED,
+            cancellationReason: 'Transaction expired after 30 minutes',
+          },
+        );
+
+        if (!expireResult.affected) {
+          continue;
+        }
+
         // Restore stock for each item
         for (const item of transaction.items) {
           await queryRunner.manager.increment(
@@ -790,20 +949,10 @@ export class TransactionService {
           );
         }
 
-        // Update transaction status to expired
-        await queryRunner.manager.update(
-          Transaction,
-          { id: transaction.id },
-          {
-            status: TransactionStatus.EXPIRED,
-            cancellationReason: 'Transaction expired after 30 minutes',
-          },
-        );
-
         // Update items status to expired
         await queryRunner.manager.update(
           TransactionItem,
-          { transactionId: transaction.id },
+          { transactionId: transaction.id, status: ItemStatus.PENDING },
           { status: ItemStatus.EXPIRED },
         );
       }
