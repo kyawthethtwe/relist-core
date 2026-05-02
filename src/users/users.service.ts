@@ -6,7 +6,10 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
 import { Repository } from 'typeorm';
+import { UpdateMeDto } from './dto/update-me.dto';
 import { User } from './entities/user/user.entity';
+
+export type SafeUser = Omit<User, 'password'>;
 
 @Injectable()
 export class UsersService {
@@ -36,6 +39,53 @@ export class UsersService {
     return this.userRepository.find();
   }
 
+  async getMe(userId: string): Promise<SafeUser> {
+    const user = await this.findById(userId);
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+
+    return this.toSafeUser(user);
+  }
+
+  async updateMe(userId: string, updateMeDto: UpdateMeDto): Promise<SafeUser> {
+    const user = await this.findById(userId);
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+
+    if (updateMeDto.email && updateMeDto.email !== user.email) {
+      const existing = await this.findByEmail(updateMeDto.email);
+      if (existing && existing.id !== userId) {
+        throw new ConflictException('Email is already in use');
+      }
+    }
+
+    const updatePayload: Partial<User> = {};
+
+    if (updateMeDto.name !== undefined) updatePayload.name = updateMeDto.name;
+    if (updateMeDto.email !== undefined)
+      updatePayload.email = updateMeDto.email.toLowerCase();
+    if (updateMeDto.phone !== undefined)
+      updatePayload.phone = updateMeDto.phone;
+    if (updateMeDto.avatarUrl !== undefined)
+      updatePayload.avatarUrl = updateMeDto.avatarUrl;
+    if (updateMeDto.address !== undefined) {
+      updatePayload.address = updateMeDto.address;
+    }
+
+    if (Object.keys(updatePayload).length > 0) {
+      await this.userRepository.update(userId, updatePayload);
+    }
+
+    const updatedUser = await this.findById(userId);
+    if (!updatedUser) {
+      throw new NotFoundException('User not found');
+    }
+
+    return this.toSafeUser(updatedUser);
+  }
+
   async findByEmail(email: string): Promise<User | null> {
     return this.userRepository.findOne({ where: { email } });
   }
@@ -51,5 +101,11 @@ export class UsersService {
     }
 
     await this.userRepository.update(id, { password: hashedPassword });
+  }
+
+  private toSafeUser(user: User): SafeUser {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { password, ...safeUser } = user;
+    return safeUser;
   }
 }

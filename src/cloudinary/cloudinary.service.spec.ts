@@ -6,7 +6,20 @@ describe('CloudinaryService', () => {
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
-      providers: [CloudinaryService],
+      providers: [
+        CloudinaryService,
+        {
+          provide: 'CLOUDINARY',
+          useValue: {
+            uploader: {
+              upload_stream: jest.fn(),
+              upload: jest.fn(),
+              destroy: jest.fn(),
+            },
+            url: jest.fn(),
+          },
+        },
+      ],
     }).compile();
 
     service = module.get<CloudinaryService>(CloudinaryService);

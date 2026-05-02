@@ -19,6 +19,14 @@ export enum UserRole {
   ADMIN = 'admin',
 }
 
+export interface UserAddress {
+  street?: string;
+  city?: string;
+  state?: string;
+  zipCode?: string;
+  country?: string;
+}
+
 @Entity()
 export class User {
   @PrimaryGeneratedColumn('uuid')
@@ -29,6 +37,12 @@ export class User {
 
   @Column({ nullable: true })
   phone: string;
+
+  @Column({ nullable: true })
+  avatarUrl: string;
+
+  @Column({ type: 'jsonb', nullable: true })
+  address: UserAddress;
 
   @Column({ nullable: true })
   password: string;

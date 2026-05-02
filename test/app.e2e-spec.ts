@@ -1,25 +1,665 @@
+import {
+  CanActivate,
+  ExecutionContext,
+  ForbiddenException,
+  INestApplication,
+  Injectable,
+  UnauthorizedException,
+  ValidationPipe,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
-import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
-import { App } from 'supertest/types';
-import { AppModule } from './../src/app.module';
+import { AuthController } from '../src/auth/auth.controller';
+import { AuthService } from '../src/auth/auth.service';
+import { JwtAuthGuard } from '../src/auth/guards/jwt-auth.guard';
+import { LocalAuthGuard } from '../src/auth/guards/local-auth.guard';
+import { StripeService } from '../src/stripe/stripe.service';
+import { StripeWebhookController } from '../src/stripe/stripe-webhook.controller';
+import { TransactionController } from '../src/transaction/transaction.controller';
+import { TransactionService } from '../src/transaction/transaction.service';
+import { UserRole } from '../src/users/entities/user/user.entity';
 
-describe('AppController (e2e)', () => {
-  let app: INestApplication<App>;
+const getHeaderValue = (
+  value: string | string[] | undefined,
+): string | undefined => (Array.isArray(value) ? value[0] : value);
 
-  beforeEach(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    }).compile();
+@Injectable()
+class TestJwtAuthGuard implements CanActivate {
+  canActivate(context: ExecutionContext): boolean {
+    const req = context.switchToHttp().getRequest<{
+      headers: Record<string, string | string[] | undefined>;
+      user?: {
+        id: string;
+        role: UserRole;
+        email: string;
+        name: string;
+      };
+    }>();
 
-    app = moduleFixture.createNestApplication();
+    const authHeader = getHeaderValue(req.headers.authorization);
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      throw new UnauthorizedException('Unauthorized');
+    }
+
+    const userId = getHeaderValue(req.headers['x-user-id']) || 'buyer-1';
+    const rawRole = getHeaderValue(req.headers['x-user-role']);
+    const role = rawRole === UserRole.ADMIN ? UserRole.ADMIN : UserRole.USER;
+
+    req.user = {
+      id: userId,
+      role,
+      email: `${userId}@test.local`,
+      name: `User ${userId}`,
+    };
+
+    return true;
+  }
+}
+
+@Injectable()
+class TestLocalAuthGuard implements CanActivate {
+  canActivate(context: ExecutionContext): boolean {
+    const req = context.switchToHttp().getRequest<{
+      user?: { id: string; role: UserRole; email: string; name: string };
+    }>();
+    req.user = {
+      id: 'user-local',
+      role: UserRole.USER,
+      email: 'local@test.local',
+      name: 'Local User',
+    };
+    return true;
+  }
+}
+
+describe('Critical Flows (e2e)', () => {
+  let app: INestApplication;
+  let httpServer: Parameters<typeof request>[0];
+  let authService: {
+    refreshToken: jest.Mock;
+  };
+  let transactionService: {
+    createTransaction: jest.Mock;
+    findAll: jest.Mock;
+    getSaleItems: jest.Mock;
+    getBuyerStats: jest.Mock;
+    getSellerStats: jest.Mock;
+    findOne: jest.Mock;
+    cancelTransaction: jest.Mock;
+    updateTransactionItem: jest.Mock;
+    createPaymentIntent: jest.Mock;
+    confirmPayment: jest.Mock;
+    confirmPaymentFromWebhook: jest.Mock;
+  };
+  let stripeService: {
+    constructWebhookEvent: jest.Mock;
+  };
+
+  beforeAll(async () => {
+    authService = {
+      refreshToken: jest.fn(),
+    };
+
+    transactionService = {
+      createTransaction: jest.fn(
+        (
+          buyerId: string,
+          dto: { items: unknown[]; shippingInfo: unknown },
+        ) => ({
+          id: 'txn-created-1',
+          buyerId,
+          itemCount: dto.items.length,
+          status: 'pending',
+        }),
+      ),
+      findAll: jest.fn((query: Record<string, unknown>) => ({
+        items: [],
+        query,
+      })),
+      getSaleItems: jest.fn(
+        (sellerId: string, query: Record<string, unknown>) => ({
+          items: [{ id: 'item-1', sellerId, status: 'processing' }],
+          query,
+        }),
+      ),
+      getBuyerStats: jest.fn((buyerId: string) => ({
+        totalOrders: 2,
+        totalAmount: 1500,
+        buyerId,
+      })),
+      getSellerStats: jest.fn((sellerId: string) => ({
+        totalSales: 3,
+        totalRevenue: 2200,
+        sellerId,
+      })),
+      findOne: jest.fn((id: string, requesterId: string, role: UserRole) => {
+        if (
+          role !== UserRole.ADMIN &&
+          requesterId !== 'buyer-1' &&
+          requesterId !== 'seller-1'
+        ) {
+          throw new ForbiddenException(
+            'You can only access your own transactions',
+          );
+        }
+        return { id, buyerId: 'buyer-1', status: 'pending' };
+      }),
+      cancelTransaction: jest.fn(
+        (id: string, requesterId: string, reason?: string) => {
+          if (requesterId !== 'buyer-1') {
+            throw new ForbiddenException(
+              'Only buyer can cancel this transaction',
+            );
+          }
+          return {
+            id,
+            status: 'cancelled',
+            cancellationReason: reason ?? null,
+          };
+        },
+      ),
+      updateTransactionItem: jest.fn(
+        (itemId: string, requesterId: string, dto: Record<string, unknown>) => {
+          if (requesterId !== 'seller-1') {
+            throw new ForbiddenException(
+              'Only seller can update transaction item',
+            );
+          }
+          return {
+            id: itemId,
+            status: dto.status ?? 'processing',
+            trackingNumber: dto.trackingNumber ?? null,
+          };
+        },
+      ),
+      createPaymentIntent: jest.fn(
+        (dto: { transactionId: string }, requesterId: string) => {
+          if (requesterId !== 'buyer-1') {
+            throw new ForbiddenException(
+              'Only the buyer can perform payment operations for this transaction',
+            );
+          }
+          return {
+            clientSecret: 'cs_test_123',
+            transactionId: dto.transactionId,
+          };
+        },
+      ),
+      confirmPayment: jest.fn(
+        (
+          transactionId: string,
+          paymentIntentId: string,
+          requesterId: string,
+        ) => {
+          if (requesterId !== 'buyer-1') {
+            throw new ForbiddenException(
+              'Only the buyer can perform payment operations for this transaction',
+            );
+          }
+          return {
+            id: transactionId,
+            paymentIntentId,
+            status: 'paid',
+          };
+        },
+      ),
+      confirmPaymentFromWebhook: jest.fn(),
+    };
+
+    stripeService = {
+      constructWebhookEvent: jest.fn(),
+    };
+
+    const moduleBuilder = Test.createTestingModule({
+      controllers: [
+        AuthController,
+        TransactionController,
+        StripeWebhookController,
+      ],
+      providers: [
+        { provide: AuthService, useValue: authService },
+        { provide: TransactionService, useValue: transactionService },
+        { provide: StripeService, useValue: stripeService },
+        {
+          provide: ConfigService,
+          useValue: {
+            get: jest.fn((key: string) => {
+              if (key === 'NODE_ENV') return 'test';
+              if (key === 'JWT_EXPIRES_IN') return '15m';
+              if (key === 'REFRESH_TOKEN_EXPIRES_IN') return '7d';
+              return undefined;
+            }),
+          },
+        },
+      ],
+    });
+
+    moduleBuilder.overrideGuard(JwtAuthGuard).useClass(TestJwtAuthGuard);
+    moduleBuilder.overrideGuard(LocalAuthGuard).useClass(TestLocalAuthGuard);
+
+    const moduleFixture: TestingModule = await moduleBuilder.compile();
+
+    app = moduleFixture.createNestApplication({
+      rawBody: true,
+    });
+    app.useGlobalPipes(
+      new ValidationPipe({
+        transform: true,
+        whitelist: true,
+      }),
+    );
     await app.init();
+    httpServer = app.getHttpServer() as Parameters<typeof request>[0];
   });
 
-  it('/ (GET)', () => {
-    return request(app.getHttpServer())
-      .get('/')
-      .expect(200)
-      .expect('Hello World!');
+  afterEach(() => {
+    jest.clearAllMocks();
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  describe('Auth refresh flow', () => {
+    it('returns 401 when refresh token is missing from both body and cookie', async () => {
+      await request(httpServer).post('/auth/refresh').send({}).expect(401);
+    });
+
+    it('refreshes access token from body token and sets access_token cookie', async () => {
+      authService.refreshToken.mockResolvedValue({
+        access_token: 'new-access-token',
+      });
+
+      const response = await request(httpServer)
+        .post('/auth/refresh')
+        .send({ refresh_token: 'refresh-from-body' })
+        .expect(201);
+
+      expect(authService.refreshToken).toHaveBeenCalledWith(
+        'refresh-from-body',
+      );
+      expect(response.body).toEqual({ message: 'Token refreshed' });
+      const cookies = response.headers['set-cookie'];
+      expect(cookies).toBeDefined();
+      expect(cookies?.[0]).toContain('access_token=new-access-token');
+    });
+
+    it('falls back to refresh token from cookie when body token is absent', async () => {
+      authService.refreshToken.mockResolvedValue({
+        access_token: 'cookie-access-token',
+      });
+
+      await request(httpServer)
+        .post('/auth/refresh')
+        .set('Cookie', ['refresh_token=refresh-from-cookie'])
+        .send({})
+        .expect(201);
+
+      expect(authService.refreshToken).toHaveBeenCalledWith(
+        'refresh-from-cookie',
+      );
+    });
+  });
+
+  describe('Transaction payment authorization boundaries', () => {
+    it('returns 401 when JWT is missing for payment-intent route', async () => {
+      await request(httpServer)
+        .post('/transaction/payment-intent')
+        .send({ transactionId: 'txn-1' })
+        .expect(401);
+    });
+
+    it('returns 400 when payment-intent payload is invalid', async () => {
+      await request(httpServer)
+        .post('/transaction/payment-intent')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({})
+        .expect(400);
+    });
+
+    it('returns 403 when non-buyer attempts to create payment-intent', async () => {
+      await request(httpServer)
+        .post('/transaction/payment-intent')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'other-user')
+        .send({ transactionId: 'txn-1' })
+        .expect(403);
+    });
+
+    it('creates payment-intent when requester is the buyer', async () => {
+      const response = await request(httpServer)
+        .post('/transaction/payment-intent')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({ transactionId: 'txn-1' })
+        .expect(201);
+
+      expect(transactionService.createPaymentIntent).toHaveBeenCalledWith(
+        { transactionId: 'txn-1' },
+        'buyer-1',
+      );
+      expect(response.body).toEqual({
+        clientSecret: 'cs_test_123',
+        transactionId: 'txn-1',
+      });
+    });
+
+    it('returns 403 when non-buyer confirms payment', async () => {
+      await request(httpServer)
+        .post('/transaction/confirm-payment/txn-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'other-user')
+        .send({ paymentIntentId: 'pi_1' })
+        .expect(403);
+    });
+
+    it('confirms payment when requester is buyer', async () => {
+      const response = await request(httpServer)
+        .post('/transaction/confirm-payment/txn-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({ paymentIntentId: 'pi_1' })
+        .expect(201);
+
+      expect(transactionService.confirmPayment).toHaveBeenCalledWith(
+        'txn-1',
+        'pi_1',
+        'buyer-1',
+      );
+      expect(response.body).toEqual({
+        id: 'txn-1',
+        paymentIntentId: 'pi_1',
+        status: 'paid',
+      });
+    });
+  });
+
+  describe('Transaction dashboard and order access flows', () => {
+    it('returns 401 for my-purchases when JWT is missing', async () => {
+      await request(httpServer).get('/transaction/my-purchases').expect(401);
+    });
+
+    it('creates transaction using authenticated buyer id', async () => {
+      const response = await request(httpServer)
+        .post('/transaction')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({
+          items: [
+            {
+              productId: '3ec5b66d-6c3f-4684-9b62-06f05879ac8e',
+              quantity: 1,
+            },
+          ],
+          shippingInfo: {
+            recipientName: 'John Doe',
+            phone: '+66123456789',
+            address: 'Bangkok',
+          },
+          paymentMethod: 'stripe',
+        })
+        .expect(201);
+
+      expect(transactionService.createTransaction).toHaveBeenCalledWith(
+        'buyer-1',
+        expect.objectContaining({
+          paymentMethod: 'stripe',
+        }),
+      );
+      expect(response.body).toEqual({
+        id: 'txn-created-1',
+        buyerId: 'buyer-1',
+        itemCount: 1,
+        status: 'pending',
+      });
+    });
+
+    it('returns 400 for invalid create transaction payload', async () => {
+      await request(httpServer)
+        .post('/transaction')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({})
+        .expect(400);
+    });
+
+    it('injects buyerId into my-purchases query', async () => {
+      const response = await request(httpServer)
+        .get('/transaction/my-purchases')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .query({ status: 'paid' })
+        .expect(200);
+
+      expect(transactionService.findAll).toHaveBeenCalledWith({
+        status: 'paid',
+        buyerId: 'buyer-1',
+        page: 1,
+        limit: 10,
+      });
+      expect(response.body).toEqual({
+        items: [],
+        query: {
+          status: 'paid',
+          buyerId: 'buyer-1',
+          page: 1,
+          limit: 10,
+        },
+      });
+    });
+
+    it('injects sellerId into my-sales query', async () => {
+      await request(httpServer)
+        .get('/transaction/my-sales')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'seller-1')
+        .query({ status: 'shipping' })
+        .expect(200);
+
+      expect(transactionService.findAll).toHaveBeenCalledWith({
+        status: 'shipping',
+        sellerId: 'seller-1',
+        page: 1,
+        limit: 10,
+      });
+    });
+
+    it('returns sales items for authenticated seller', async () => {
+      const response = await request(httpServer)
+        .get('/transaction/my-sales-items')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'seller-1')
+        .query({ status: 'shipping' })
+        .expect(200);
+
+      expect(transactionService.getSaleItems).toHaveBeenCalledWith('seller-1', {
+        status: 'shipping',
+        page: 1,
+        limit: 10,
+      });
+      expect(response.body).toEqual({
+        items: [{ id: 'item-1', sellerId: 'seller-1', status: 'processing' }],
+        query: { status: 'shipping', page: 1, limit: 10 },
+      });
+    });
+
+    it('returns combined buyer/seller stats in my-stats', async () => {
+      const response = await request(httpServer)
+        .get('/transaction/my-stats')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .expect(200);
+
+      expect(transactionService.getBuyerStats).toHaveBeenCalledWith('buyer-1');
+      expect(transactionService.getSellerStats).toHaveBeenCalledWith('buyer-1');
+      expect(response.body).toEqual({
+        buyer: {
+          totalOrders: 2,
+          totalAmount: 1500,
+          buyerId: 'buyer-1',
+        },
+        seller: {
+          totalSales: 3,
+          totalRevenue: 2200,
+          sellerId: 'buyer-1',
+        },
+      });
+    });
+
+    it('returns 403 when outsider fetches transaction by id', async () => {
+      await request(httpServer)
+        .get('/transaction/txn-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'outsider')
+        .expect(403);
+    });
+
+    it('allows admin to fetch transaction by id', async () => {
+      const response = await request(httpServer)
+        .get('/transaction/txn-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'admin-1')
+        .set('x-user-role', UserRole.ADMIN)
+        .expect(200);
+
+      expect(transactionService.findOne).toHaveBeenCalledWith(
+        'txn-1',
+        'admin-1',
+        UserRole.ADMIN,
+      );
+      expect(response.body).toEqual({
+        id: 'txn-1',
+        buyerId: 'buyer-1',
+        status: 'pending',
+      });
+    });
+
+    it('returns 403 when non-buyer cancels transaction', async () => {
+      await request(httpServer)
+        .delete('/transaction/txn-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'seller-1')
+        .send({ reason: 'Not allowed' })
+        .expect(403);
+    });
+
+    it('cancels transaction for buyer with reason', async () => {
+      const response = await request(httpServer)
+        .delete('/transaction/txn-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({ reason: 'Changed my mind' })
+        .expect(200);
+
+      expect(transactionService.cancelTransaction).toHaveBeenCalledWith(
+        'txn-1',
+        'buyer-1',
+        'Changed my mind',
+      );
+      expect(response.body).toEqual({
+        id: 'txn-1',
+        status: 'cancelled',
+        cancellationReason: 'Changed my mind',
+      });
+    });
+
+    it('returns 400 when transaction item update payload is invalid', async () => {
+      await request(httpServer)
+        .patch('/transaction/item/item-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'seller-1')
+        .send({ status: 'not-a-valid-status' })
+        .expect(400);
+    });
+
+    it('returns 403 when non-seller updates transaction item', async () => {
+      await request(httpServer)
+        .patch('/transaction/item/item-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({ status: 'shipped' })
+        .expect(403);
+    });
+
+    it('updates transaction item for seller', async () => {
+      const response = await request(httpServer)
+        .patch('/transaction/item/item-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'seller-1')
+        .send({
+          status: 'shipped',
+          trackingNumber: 'TH123',
+        })
+        .expect(200);
+
+      expect(transactionService.updateTransactionItem).toHaveBeenCalledWith(
+        'item-1',
+        'seller-1',
+        expect.objectContaining({
+          status: 'shipped',
+          trackingNumber: 'TH123',
+        }),
+      );
+      expect(response.body).toEqual({
+        id: 'item-1',
+        status: 'shipped',
+        trackingNumber: 'TH123',
+      });
+    });
+  });
+
+  describe('Stripe webhook flow', () => {
+    it('returns 400 when stripe-signature header is missing', async () => {
+      await request(httpServer)
+        .post('/stripe/webhook')
+        .set('Content-Type', 'application/json')
+        .send({ id: 'evt_1' })
+        .expect(400);
+    });
+
+    it('returns 400 when webhook signature validation fails', async () => {
+      stripeService.constructWebhookEvent.mockImplementation(() => {
+        throw new Error('Invalid signature');
+      });
+
+      const response = await request(httpServer)
+        .post('/stripe/webhook')
+        .set('stripe-signature', 'bad-signature')
+        .set('Content-Type', 'application/json')
+        .send({ id: 'evt_1' })
+        .expect(400);
+
+      const body = response.body as { message?: string };
+      expect(body.message).toContain('Webhook error: Invalid signature');
+    });
+
+    it('handles payment_intent.succeeded and confirms payment from webhook', async () => {
+      stripeService.constructWebhookEvent.mockReturnValue({
+        type: 'payment_intent.succeeded',
+        data: {
+          object: {
+            id: 'pi_1',
+            metadata: {
+              transactionId: 'txn_1',
+            },
+          },
+        },
+      });
+
+      const response = await request(httpServer)
+        .post('/stripe/webhook')
+        .set('stripe-signature', 'sig_123')
+        .set('Content-Type', 'application/json')
+        .send({ id: 'evt_1' })
+        .expect(201);
+
+      expect(transactionService.confirmPaymentFromWebhook).toHaveBeenCalledWith(
+        'txn_1',
+        'pi_1',
+      );
+      expect(response.body).toEqual({ received: true });
+    });
   });
 });
