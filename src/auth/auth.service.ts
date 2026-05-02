@@ -74,6 +74,9 @@ export class AuthService {
         email: user.email,
         name: user.name,
         role: user.role,
+        phone: user.phone,
+        avatarUrl: user.avatarUrl,
+        address: user.address,
       },
     };
   }
@@ -152,9 +155,32 @@ export class AuthService {
       this.PASSWORD_RESET_EXPIRY,
     );
 
-    // TODO: Send email with reset token
-    // This would typically integrate with an email service
-    console.log(`Password reset token for ${email}: ${resetToken}`);
+    const appUrl = this.getPrimaryAppUrl();
+    const resetUrl = appUrl
+      ? `${appUrl}/auth/reset-password?token=${encodeURIComponent(resetToken)}&email=${encodeURIComponent(email)}`
+      : null;
+
+    await this.emailService
+      .sendEmail({
+        to: email,
+        subject: 'Reset your ReVibe password',
+        html: `
+          <h1>Password Reset Request</h1>
+          <p>We received a request to reset your password.</p>
+          ${
+            resetUrl
+              ? `<p><a href="${resetUrl}">Click here to reset your password</a></p>`
+              : `<p>Use this token to reset your password: <strong>${resetToken}</strong></p>`
+          }
+          <p>This link/token expires in 1 hour.</p>
+          <p>If you did not request this, you can safely ignore this email.</p>
+        `,
+      })
+      .catch((error: unknown) => {
+        const message =
+          error instanceof Error ? error.message : JSON.stringify(error ?? {});
+        console.error('Failed to send password reset email:', message);
+      });
   }
 
   async resetPassword(
@@ -280,5 +306,18 @@ export class AuthService {
         <p>If you did not sign up, please ignore this email.</p>
       `,
     });
+  }
+
+  private getPrimaryAppUrl(): string | null {
+    const raw = this.configService.get<string>('APP_URL');
+    if (!raw) return null;
+
+    const primary = raw
+      .split(',')
+      .map((value) => value.trim())
+      .find(Boolean);
+
+    if (!primary) return null;
+    return primary.endsWith('/') ? primary.slice(0, -1) : primary;
   }
 }

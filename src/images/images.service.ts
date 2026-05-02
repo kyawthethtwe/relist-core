@@ -4,7 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import { CloudinaryService } from '../cloudinary/cloudinary.service';
 import { CreateImageDto } from './dto/create-image.dto';
 import { UpdateImageDto } from './dto/update-image.dto';
@@ -159,6 +159,33 @@ export class ImagesService {
         order: 'ASC',
       },
     });
+  }
+
+  // Find images for multiple entities in one query, grouped by entityId
+  async findByEntities(
+    entityIds: string[],
+    entityType: string,
+  ): Promise<Map<string, Image[]>> {
+    if (!entityIds.length) {
+      return new Map<string, Image[]>();
+    }
+
+    const images = await this.imageRepository.find({
+      where: { entityType, entityId: In(entityIds) },
+      order: {
+        isMain: 'DESC',
+        order: 'ASC',
+      },
+    });
+
+    const imagesByEntityId = new Map<string, Image[]>();
+    for (const image of images) {
+      const current = imagesByEntityId.get(image.entityId) || [];
+      current.push(image);
+      imagesByEntityId.set(image.entityId, current);
+    }
+
+    return imagesByEntityId;
   }
 
   //Find one image by ID

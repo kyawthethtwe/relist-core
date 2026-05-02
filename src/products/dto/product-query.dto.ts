@@ -91,5 +91,5 @@ export class ProductQueryDto {
     if (typeof value === 'boolean') return value;
     throw new Error('Invalid boolean value');
   })
-  includeImages?: boolean = false;
+  includeImages?: boolean = true;
 }

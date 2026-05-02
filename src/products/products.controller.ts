@@ -86,7 +86,6 @@ export class ProductsController {
     if (req?.user?.id) {
       options.userId = req.user.id;
     }
-    console.log('User ID ==> ', req?.user?.id);
     return this.productsService.findAll(options);
   }
 
@@ -171,6 +170,29 @@ export class ProductsController {
   @ApiResponse({ status: 404, description: 'Seller not found' })
   async getSellerProducts(@Param('sellerId', ParseUUIDPipe) sellerId: string) {
     return this.productsService.getSellerProducts(sellerId);
+  }
+
+  @Get('nearby')
+  @ApiOperation({ summary: 'Get nearby products based on location' })
+  @ApiResponse({
+    status: 200,
+    description: 'Nearby products retrieved successfully',
+  })
+  async getNearbyProducts(
+    @Query('latitude') latitude: string,
+    @Query('longitude') longitude: string,
+    @Query('radius') radius: string = '10', // Default 10km radius
+    @Query('limit') limit: string = '20',
+  ) {
+    // This would need a more sophisticated location-based search
+    // For now, return a filtered list
+    // TODO: Use latitude, longitude, and radius for actual geospatial filtering
+    console.log('Location params:', { latitude, longitude, radius }); // Placeholder usage
+    const queryDto: ProductQueryDto = {
+      page: 1,
+      limit: parseInt(limit, 10),
+    };
+    return this.productsService.findAll(queryDto);
   }
 
   @Get(':id')
@@ -289,29 +311,6 @@ export class ProductsController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   async clearAllFavorites(@Req() req: AuthenticatedRequest) {
     return this.productsService.clearAllFavorites(req.user.id);
-  }
-
-  @Get('nearby')
-  @ApiOperation({ summary: 'Get nearby products based on location' })
-  @ApiResponse({
-    status: 200,
-    description: 'Nearby products retrieved successfully',
-  })
-  async getNearbyProducts(
-    @Query('latitude') latitude: string,
-    @Query('longitude') longitude: string,
-    @Query('radius') radius: string = '10', // Default 10km radius
-    @Query('limit') limit: string = '20',
-  ) {
-    // This would need a more sophisticated location-based search
-    // For now, return a filtered list
-    // TODO: Use latitude, longitude, and radius for actual geospatial filtering
-    console.log('Location params:', { latitude, longitude, radius }); // Placeholder usage
-    const queryDto: ProductQueryDto = {
-      page: 1,
-      limit: parseInt(limit, 10),
-    };
-    return this.productsService.findAll(queryDto);
   }
 
   @Delete(':id')

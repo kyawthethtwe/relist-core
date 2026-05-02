@@ -8,7 +8,20 @@ describe('ImagesController', () => {
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [ImagesController],
-      providers: [ImagesService],
+      providers: [
+        {
+          provide: ImagesService,
+          useValue: {
+            create: jest.fn(),
+            addMultipleImages: jest.fn(),
+            findAll: jest.fn(),
+            findOne: jest.fn(),
+            update: jest.fn(),
+            remove: jest.fn(),
+            removeByEntity: jest.fn(),
+          },
+        },
+      ],
     }).compile();
 
     controller = module.get<ImagesController>(ImagesController);

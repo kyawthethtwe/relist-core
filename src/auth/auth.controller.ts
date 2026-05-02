@@ -19,6 +19,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Request, Response, CookieOptions } from 'express';
 import { User } from '../users/entities/user/user.entity';
+import { UsersService } from '../users/users.service';
 import { AuthService } from './auth.service';
 import { Public } from './decorators/public.decorator';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
@@ -39,6 +40,7 @@ export class AuthController {
   constructor(
     private authService: AuthService,
     private configService: ConfigService,
+    private usersService: UsersService,
   ) {}
 
   @Public()
@@ -127,7 +129,7 @@ export class AuthController {
   })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   getProfile(@Req() req: RequestWithUser) {
-    return req.user;
+    return this.usersService.getMe(req.user.id);
   }
 
   @Public()

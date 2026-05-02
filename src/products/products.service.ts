@@ -107,7 +107,7 @@ export class ProductsService {
       status = ProductStatus.ACTIVE,
       sortBy = 'createdAt',
       sortOrder = 'DESC',
-      includeImages = false,
+      includeImages = true,
       favorited,
       userId,
     } = options || {};
@@ -204,17 +204,18 @@ export class ProductsService {
     const [products, total] = await query.getManyAndCount();
 
     // Optionally include images
-    let productsWithImages = products;
-    if (includeImages) {
-      productsWithImages = await Promise.all(
-        products.map(async (product) => {
-          const images = await this.imageService.findByEntity(
-            product.id,
-            'product',
-          );
-          return { ...product, images };
-        }),
+    let productsWithImages: ProductWithImages[] = products;
+    if (includeImages && products.length) {
+      const productIds = products.map((product) => product.id);
+      const imagesByProductId = await this.imageService.findByEntities(
+        productIds,
+        'product',
       );
+
+      productsWithImages = products.map((product) => ({
+        ...product,
+        images: imagesByProductId.get(product.id) || [],
+      }));
     }
     // Decorate with favorite status if userId is provided
     if (userId && !favorited) {
@@ -223,10 +224,7 @@ export class ProductsService {
         userId,
       );
     }
-    // this.logger.log(
-    //   `Fetched Products - count: ${Array.isArray(productsWithImages) ? productsWithImages.length : 0}`,
-    // );
-    // this.logger.debug(`Products data: ${JSON.stringify(productsWithImages)}`);
+
     return {
       products: productsWithImages,
       total,
@@ -361,7 +359,7 @@ export class ProductsService {
     products: Product[];
     total: number;
     page: number;
-    limit: number;
+    totalPages: number;
   }> {
     const result = await this.findAll({
       ...queryDto,
@@ -373,7 +371,7 @@ export class ProductsService {
       products: result.products,
       total: result.total,
       page: result.page,
-      limit: queryDto.limit || 20,
+      totalPages: result.totalPages,
     };
   }
 

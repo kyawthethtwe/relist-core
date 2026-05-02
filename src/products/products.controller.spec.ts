@@ -1,233 +1,300 @@
-// import { INestApplication } from '@nestjs/common';
-// import { Test, TestingModule } from '@nestjs/testing';
-// import { getRepositoryToken } from '@nestjs/typeorm';
-// import * as request from 'supertest';
-// import { Repository } from 'typeorm';
+import { Test, TestingModule } from '@nestjs/testing';
+import { User } from '../users/entities/user/user.entity';
+import { CreateProductDto } from './dto/create-product.dto';
+import { ProductQueryDto } from './dto/product-query.dto';
+import { ProductSearchDto } from './dto/product-search.dto';
+import { UpdateProductDto } from './dto/update-product.dto';
+import {
+  Product,
+  ProductCondition,
+  ProductStatus,
+} from './entities/product.entity';
+import { ProductsController } from './products.controller';
+import { ProductsService } from './products.service';
 
-// import { CreateProductDto } from './dto/create-product.dto';
-// import { UpdateProductDto } from './dto/update-product.dto';
-// import {
-//   Product,
-//   ProductCondition,
-//   ProductStatus,
-// } from './entities/product.entity';
-// import { ProductsController } from './products.controller';
-// import { ProductsService } from './products.service';
-// import { ProductCacheService } from './services/product-cache.service';
+const makeProduct = (overrides: Partial<Product> = {}): Product =>
+  ({
+    id: 'product-1',
+    title: 'Product',
+    description: 'Description',
+    price: 100,
+    condition: ProductCondition.GOOD,
+    status: ProductStatus.ACTIVE,
+    attributes: {},
+    location: 'Bangkok',
+    latitude: 1,
+    longitude: 1,
+    seller: undefined as unknown as Product['seller'],
+    sellerId: 'seller-1',
+    favoritedBy: [],
+    images: [],
+    category: undefined as unknown as Product['category'],
+    categoryId: 'category-1',
+    isNegotiable: false,
+    isAvailable: true,
+    viewCount: 5,
+    favoriteCount: 2,
+    quantity: 3,
+    originalPrice: 150,
+    brand: 'Brand',
+    model: 'Model',
+    yearOfPurchase: 2024,
+    hasWarranty: false,
+    warrantyExpiration: undefined as unknown as Date,
+    reasonForSelling: 'Upgrade',
+    isUrgentSale: false,
+    availableUntil: undefined as unknown as Date,
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+    ...overrides,
+  }) as Product;
 
-// describe('ProductsController (integration)', () => {
-//   let app: INestApplication;
-//   let controller: ProductsController;
-//   let service: ProductsService;
-//   let repository: Repository<Product>;
+describe('ProductsController', () => {
+  let controller: ProductsController;
+  let productsService: {
+    create: jest.Mock;
+    findAll: jest.Mock;
+    advancedSearch: jest.Mock;
+    getFeaturedProducts: jest.Mock;
+    getSellerProducts: jest.Mock;
+    findOne: jest.Mock;
+    update: jest.Mock;
+    markAsSold: jest.Mock;
+    toggleFavorite: jest.Mock;
+    getUserFavorites: jest.Mock;
+    getFavoriteCount: jest.Mock;
+    clearAllFavorites: jest.Mock;
+    remove: jest.Mock;
+  };
 
-//   const mockProduct = {
-//     id: '123e4567-e89b-12d3-a456-426614174000',
-//     title: 'Test Product',
-//     description: 'Test Description',
-//     price: 100,
-//     condition: ProductCondition.GOOD,
-//     status: ProductStatus.ACTIVE,
-//     location: 'Test Location',
-//     latitude: 40.7128,
-//     longitude: -74.006,
-//     viewCount: 5,
-//     favoriteCount: 2,
-//     sellerId: 'seller-123',
-//     categoryId: 'category-123',
-//     createdAt: new Date(),
-//     updatedAt: new Date(),
-//   } as Product;
+  beforeEach(async () => {
+    productsService = {
+      create: jest.fn(),
+      findAll: jest.fn(),
+      advancedSearch: jest.fn(),
+      getFeaturedProducts: jest.fn(),
+      getSellerProducts: jest.fn(),
+      findOne: jest.fn(),
+      update: jest.fn(),
+      markAsSold: jest.fn(),
+      toggleFavorite: jest.fn(),
+      getUserFavorites: jest.fn(),
+      getFavoriteCount: jest.fn(),
+      clearAllFavorites: jest.fn(),
+      remove: jest.fn(),
+    };
 
-//   const mockUser = {
-//     id: 'seller-123',
-//     email: 'test@example.com',
-//   };
+    const module: TestingModule = await Test.createTestingModule({
+      controllers: [ProductsController],
+      providers: [
+        {
+          provide: ProductsService,
+          useValue: productsService,
+        },
+      ],
+    }).compile();
 
-//   beforeEach(async () => {
-//     const mockRepository = {
-//       create: jest.fn(),
-//       save: jest.fn(),
-//       find: jest.fn(),
-//       findOne: jest.fn(),
-//       findAndCount: jest.fn(),
-//       update: jest.fn(),
-//       increment: jest.fn(),
-//       softDelete: jest.fn(),
-//       createQueryBuilder: jest.fn(() => ({
-//         where: jest.fn().mockReturnThis(),
-//         andWhere: jest.fn().mockReturnThis(),
-//         orWhere: jest.fn().mockReturnThis(),
-//         leftJoinAndSelect: jest.fn().mockReturnThis(),
-//         orderBy: jest.fn().mockReturnThis(),
-//         skip: jest.fn().mockReturnThis(),
-//         take: jest.fn().mockReturnThis(),
-//         getManyAndCount: jest.fn(),
-//       })),
-//     };
+    controller = module.get<ProductsController>(ProductsController);
+  });
 
-//     // Mock cache service methods
-//     const mockCacheService = {
-//       invalidateProductCache: jest.fn(),
-//       getCachedProduct: jest.fn(),
-//       cacheProduct: jest.fn(),
-//       getCachedFeaturedProducts: jest.fn(),
-//       cacheFeaturedProducts: jest.fn(),
-//       getCachedSellerProducts: jest.fn(),
-//       cacheSellerProducts: jest.fn(),
-//     };
+  afterEach(() => {
+    jest.clearAllMocks();
+  });
 
-//     const module: TestingModule = await Test.createTestingModule({
-//       controllers: [ProductsController],
-//       providers: [
-//         ProductsService,
-//         {
-//           provide: getRepositoryToken(Product),
-//           useValue: mockRepository,
-//         },
-//         {
-//           provide: ProductCacheService,
-//           useValue: mockCacheService,
-//         },
-//       ],
-//     }).compile();
+  it('should be defined', () => {
+    expect(controller).toBeDefined();
+  });
 
-//     app = module.createNestApplication();
-//     await app.init();
+  it('create delegates with seller id and files', async () => {
+    const dto: CreateProductDto = {
+      title: 'Keyboard',
+      description: 'Used keyboard',
+      price: 100,
+      condition: ProductCondition.GOOD,
+      categoryId: 'category-1',
+    };
+    const files = [{ originalname: 'a.jpg' }] as Express.Multer.File[];
+    const req = { user: { id: 'seller-1' } as User };
 
-//     controller = module.get<ProductsController>(ProductsController);
-//     service = module.get<ProductsService>(ProductsService);
-//     repository = module.get<Repository<Product>>(getRepositoryToken(Product));
-//   });
+    await controller.create(dto, files, req as never);
 
-//   afterEach(async () => {
-//     await app.close();
-//     jest.clearAllMocks();
-//   });
+    expect(productsService.create).toHaveBeenCalledWith(dto, 'seller-1', files);
+  });
 
-//   it('should be defined', () => {
-//     expect(controller).toBeDefined();
-//   });
+  it('findAll attaches userId when request has authenticated user', async () => {
+    const queryDto: ProductQueryDto = {
+      page: 1,
+      limit: 20,
+      search: 'keyboard',
+    };
+    const req = { user: { id: 'user-1' } as User };
 
-//   describe('GET /products', () => {
-//     it('should return paginated products', async () => {
-//       const mockProducts = [mockProduct];
-//       const mockResult = {
-//         products: mockProducts,
-//         total: 1,
-//         page: 1,
-//         totalPages: 1,
-//       };
+    await controller.findAll(queryDto, req as never);
 
-//       jest.spyOn(service, 'findAll').mockResolvedValue(mockResult);
+    expect(productsService.findAll).toHaveBeenCalledWith({
+      ...queryDto,
+      userId: 'user-1',
+    });
+  });
 
-//       const response = await request(app.getHttpServer())
-//         .get('/products')
-//         .query({ page: 1, limit: 10 })
-//         .expect(200);
+  it('findAll does not attach userId for anonymous request', async () => {
+    const queryDto: ProductQueryDto = {
+      page: 1,
+      limit: 20,
+      search: 'keyboard',
+    };
 
-//       expect(response.body.total).toBe(1);
-//       expect(response.body.page).toBe(1);
-//       expect(response.body.totalPages).toBe(1);
-//       expect(response.body.products).toHaveLength(1);
-//       expect(response.body.products[0].id).toBe(mockProduct.id);
-//       expect(response.body.products[0].title).toBe(mockProduct.title);
-//     });
-//   });
+    await controller.findAll(queryDto, undefined);
 
-//   describe('Controller methods', () => {
-//     it('should create a new product', async () => {
-//       const createProductDto: CreateProductDto = {
-//         title: 'New Product',
-//         description: 'New Description',
-//         price: 150,
-//         condition: ProductCondition.GOOD,
-//         location: 'New Location',
-//         latitude: 40.7128,
-//         longitude: -74.006,
-//         categoryId: 'category-123',
-//       };
+    expect(productsService.findAll).toHaveBeenCalledWith({
+      ...queryDto,
+    });
+  });
 
-//       const expectedProduct = { ...mockProduct, ...createProductDto };
-//       jest.spyOn(service, 'create').mockResolvedValue(expectedProduct);
+  it('search delegates to advancedSearch', async () => {
+    const dto: ProductSearchDto = { query: 'keyboard', page: 1, limit: 10 };
 
-//       const mockReq = {
-//         user: mockUser,
-//         body: createProductDto,
-//       };
+    await controller.search(dto);
 
-//       const result = await controller.create(createProductDto, mockReq as any);
+    expect(productsService.advancedSearch).toHaveBeenCalledWith(dto);
+  });
 
-//       expect(result).toEqual(expectedProduct);
-//       expect(service.create).toHaveBeenCalledWith(
-//         createProductDto,
-//         mockUser.id,
-//       );
-//     });
+  it('getFeatured parses limit and delegates', async () => {
+    await controller.getFeatured('8');
+    expect(productsService.getFeaturedProducts).toHaveBeenCalledWith(8);
+  });
 
-//     it('should update a product', async () => {
-//       const updateProductDto: UpdateProductDto = {
-//         title: 'Updated Product',
-//         price: 200,
-//       };
+  it('getFeatured uses default limit when missing', async () => {
+    await controller.getFeatured(undefined);
+    expect(productsService.getFeaturedProducts).toHaveBeenCalledWith(10);
+  });
 
-//       const updatedProduct = { ...mockProduct, ...updateProductDto };
-//       jest.spyOn(service, 'update').mockResolvedValue(updatedProduct);
+  it('getMyProducts delegates with current user id', async () => {
+    const req = { user: { id: 'seller-1' } as User };
 
-//       const mockReq = {
-//         user: mockUser,
-//         params: { id: mockProduct.id },
-//         body: updateProductDto,
-//       };
+    await controller.getMyProducts(req as never);
+    expect(productsService.getSellerProducts).toHaveBeenCalledWith('seller-1');
+  });
 
-//       const result = await controller.update(
-//         mockProduct.id,
-//         updateProductDto,
-//         mockReq as any,
-//       );
+  it('getProductStatistics aggregates totals by product status and metrics', async () => {
+    productsService.getSellerProducts.mockResolvedValue([
+      makeProduct({
+        id: 'p1',
+        status: ProductStatus.ACTIVE,
+        viewCount: 3,
+        favoriteCount: 1,
+      }),
+      makeProduct({
+        id: 'p2',
+        status: ProductStatus.SOLD,
+        viewCount: 7,
+        favoriteCount: 4,
+      }),
+    ]);
 
-//       expect(result).toEqual(updatedProduct);
-//       expect(service.update).toHaveBeenCalledWith(
-//         mockProduct.id,
-//         updateProductDto,
-//         mockUser.id,
-//       );
-//     });
+    const result = await controller.getProductStatistics({
+      user: { id: 'seller-1' } as User,
+    } as never);
 
-//     it('should get my products', async () => {
-//       const mockUserProducts = [mockProduct];
-//       jest
-//         .spyOn(service, 'getSellerProducts')
-//         .mockResolvedValue(mockUserProducts);
+    expect(result).toEqual({
+      totalProducts: 2,
+      activeProducts: 1,
+      soldProducts: 1,
+      totalViews: 10,
+      totalFavorites: 5,
+    });
+  });
 
-//       const mockReq = {
-//         user: mockUser,
-//       };
+  it('getSellerProducts delegates by seller id', async () => {
+    await controller.getSellerProducts('seller-1');
+    expect(productsService.getSellerProducts).toHaveBeenCalledWith('seller-1');
+  });
 
-//       const result = await controller.getMyProducts(mockReq as any);
+  it('findOne delegates by product id', async () => {
+    await controller.findOne('product-1');
+    expect(productsService.findOne).toHaveBeenCalledWith('product-1');
+  });
 
-//       expect(result).toEqual(mockUserProducts);
-//       expect(service.getSellerProducts).toHaveBeenCalledWith(mockUser.id);
-//     });
+  it('update delegates with seller context and isAdmin false', async () => {
+    const dto: UpdateProductDto = { title: 'Updated' };
+    const files = [{ originalname: 'a.jpg' }] as Express.Multer.File[];
+    const req = { user: { id: 'seller-1' } as User };
 
-//     it('should get seller statistics', async () => {
-//       const mockProducts = [mockProduct];
-//       jest.spyOn(service, 'getSellerProducts').mockResolvedValue(mockProducts);
+    await controller.update('product-1', dto, files, req as never);
 
-//       const mockReq = {
-//         user: mockUser,
-//       };
+    expect(productsService.update).toHaveBeenCalledWith(
+      'product-1',
+      dto,
+      'seller-1',
+      false,
+      files,
+    );
+  });
 
-//       const result = await controller.getProductStatistics(mockReq as any);
+  it('markAsSold delegates with product id and seller id', async () => {
+    const req = { user: { id: 'seller-1' } as User };
 
-//       expect(result).toEqual({
-//         totalProducts: 1,
-//         activeProducts: 1,
-//         soldProducts: 0,
-//         totalViews: 5,
-//         totalFavorites: 2,
-//       });
-//       expect(service.getSellerProducts).toHaveBeenCalledWith(mockUser.id);
-//     });
-//   });
-// });
+    await controller.markAsSold('product-1', req as never);
+    expect(productsService.markAsSold).toHaveBeenCalledWith(
+      'product-1',
+      'seller-1',
+    );
+  });
+
+  it('toggleFavorite delegates with user id and product id', async () => {
+    const req = { user: { id: 'user-1' } as User };
+
+    await controller.toggleFavorite('product-1', req as never);
+    expect(productsService.toggleFavorite).toHaveBeenCalledWith(
+      'user-1',
+      'product-1',
+    );
+  });
+
+  it('getMyFavorites delegates with user id and query dto', async () => {
+    const queryDto: ProductQueryDto = { page: 1, limit: 10 };
+    const req = { user: { id: 'user-1' } as User };
+
+    await controller.getMyFavorites(queryDto, req as never);
+    expect(productsService.getUserFavorites).toHaveBeenCalledWith(
+      'user-1',
+      queryDto,
+    );
+  });
+
+  it('getFavoriteCount wraps service result in count object', async () => {
+    productsService.getFavoriteCount.mockResolvedValue(7);
+
+    const result = await controller.getFavoriteCount({
+      user: { id: 'user-1' } as User,
+    } as never);
+
+    expect(result).toEqual({ count: 7 });
+  });
+
+  it('clearAllFavorites delegates with user id', async () => {
+    const req = { user: { id: 'user-1' } as User };
+
+    await controller.clearAllFavorites(req as never);
+    expect(productsService.clearAllFavorites).toHaveBeenCalledWith('user-1');
+  });
+
+  it('getNearbyProducts parses limit and delegates to findAll with page 1', async () => {
+    await controller.getNearbyProducts('13.7', '100.5', '10', '15');
+
+    expect(productsService.findAll).toHaveBeenCalledWith({
+      page: 1,
+      limit: 15,
+    });
+  });
+
+  it('remove delegates with product id and current user id', async () => {
+    const req = { user: { id: 'seller-1' } as User };
+
+    await controller.remove('product-1', req as never);
+    expect(productsService.remove).toHaveBeenCalledWith(
+      'product-1',
+      'seller-1',
+    );
+  });
+});
