@@ -202,7 +202,9 @@ describe('UsersService', () => {
       jest.spyOn(service, 'findById').mockResolvedValue(user);
       jest
         .spyOn(service, 'findByEmail')
-        .mockResolvedValue(makeUser({ id: 'other-user', email: 'taken@test.com' }));
+        .mockResolvedValue(
+          makeUser({ id: 'other-user', email: 'taken@test.com' }),
+        );
 
       await expect(
         service.updateMe(user.id, { email: 'taken@test.com' }),

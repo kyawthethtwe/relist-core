@@ -24,6 +24,7 @@ describe('CategoryService', () => {
     const imagesServiceMock = {
       create: jest.fn(),
       findByEntity: jest.fn(),
+      findByEntities: jest.fn().mockResolvedValue(new Map()),
       removeByEntity: jest.fn(),
     };
 

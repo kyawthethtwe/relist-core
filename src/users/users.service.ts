@@ -19,16 +19,15 @@ export class UsersService {
   ) {}
 
   async create(email: string, password: string, name: string): Promise<User> {
-    // const hash = await bcrypt.hash(password, 10);
-    // const user = this.userRepository.create({ email, password: hash, name });
-    const existingUser = await this.findByEmail(email);
+    const normalizedEmail = this.normalizeEmail(email);
+    const existingUser = await this.findByEmail(normalizedEmail);
     if (existingUser) {
       throw new ConflictException('User already exists');
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
     const user = this.userRepository.create({
-      email,
+      email: normalizedEmail,
       password: hashedPassword,
       name,
     });
@@ -87,7 +86,24 @@ export class UsersService {
   }
 
   async findByEmail(email: string): Promise<User | null> {
-    return this.userRepository.findOne({ where: { email } });
+    return this.userRepository.findOne({
+      where: { email: this.normalizeEmail(email) },
+    });
+  }
+
+  // Login needs the hash, which is select:false on the entity
+  async findByEmailWithPassword(email: string): Promise<User | null> {
+    return this.userRepository
+      .createQueryBuilder('user')
+      .addSelect('user.password')
+      .where('user.email = :email', { email: this.normalizeEmail(email) })
+      .getOne();
+  }
+
+  // Emails are stored and looked up lowercased so 'Foo@x.com' and
+  // 'foo@x.com' cannot become two accounts
+  private normalizeEmail(email: string): string {
+    return email.trim().toLowerCase();
   }
 
   async findById(id: string): Promise<User | null> {

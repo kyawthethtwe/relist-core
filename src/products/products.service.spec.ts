@@ -130,6 +130,7 @@ describe('ProductsService', () => {
   let imageService: {
     addMultipleImages: jest.Mock;
     findByEntity: jest.Mock;
+    findByEntities: jest.Mock;
     removeByEntity: jest.Mock;
   };
   let categoryService: { findOne: jest.Mock };
@@ -169,6 +170,7 @@ describe('ProductsService', () => {
     imageService = {
       addMultipleImages: jest.fn(),
       findByEntity: jest.fn(),
+      findByEntities: jest.fn().mockResolvedValue(new Map()),
       removeByEntity: jest.fn(),
     };
 
@@ -328,9 +330,9 @@ describe('ProductsService', () => {
       const rows = [makeProduct({ id: 'product-1' })];
       const qb = createQueryBuilderMock(rows, 1);
       productRepository.createQueryBuilder?.mockReturnValue(qb);
-      imageService.findByEntity.mockResolvedValue([
-        makeImage({ entityId: 'product-1' }),
-      ]);
+      imageService.findByEntities.mockResolvedValue(
+        new Map([['product-1', [makeImage({ entityId: 'product-1' })]]]),
+      );
       userFavoriteRepository.find?.mockResolvedValue([
         { productId: 'product-1' },
       ]);
@@ -340,8 +342,8 @@ describe('ProductsService', () => {
         userId: 'user-1',
       });
 
-      expect(imageService.findByEntity).toHaveBeenCalledWith(
-        'product-1',
+      expect(imageService.findByEntities).toHaveBeenCalledWith(
+        ['product-1'],
         'product',
       );
       expect(userFavoriteRepository.find).toHaveBeenCalledWith(
@@ -464,7 +466,7 @@ describe('ProductsService', () => {
         .mockResolvedValue(
           makeProduct({ id: 'product-1', sellerId: 'seller-1' }),
         );
-      imageService.removeByEntity.mockResolvedValue(undefined);
+      imageService.findByEntity.mockResolvedValue([]);
       imageService.addMultipleImages.mockRejectedValue(
         new Error('upload failed'),
       );
@@ -728,7 +730,9 @@ describe('ProductsService', () => {
       const image = makeImage({ entityId: 'product-1' });
       cacheService.getCachedSellerProducts.mockResolvedValue(null);
       productRepository.find?.mockResolvedValue(products);
-      imageService.findByEntity.mockResolvedValue([image]);
+      imageService.findByEntities.mockResolvedValue(
+        new Map([['product-1', [image]]]),
+      );
 
       const result = await service.getSellerProducts('seller-1');
 

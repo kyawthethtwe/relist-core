@@ -12,15 +12,15 @@ export class ProductCacheService {
   private readonly logger = new Logger(ProductCacheService.name);
   private readonly cacheKeyRegistry = new Set<string>();
 
-  // Cache TTL in seconds
+  // Cache TTL in milliseconds (cache-manager v6 expects ms)
   private readonly CACHE_TTL = {
-    FEATURED_PRODUCTS: 300, // 5 minutes
-    PRODUCT_DETAILS: 600, // 10 minutes
-    SEARCH_RESULTS: 180, // 3 minutes
-    CATEGORY_PRODUCTS: 240, // 4 minutes
-    SELLER_PRODUCTS: 120, // 2 minutes
-    STATISTICS: 600, // 10 minutes
-    POPULAR_SEARCHES: 3600, // 1 hour
+    FEATURED_PRODUCTS: 5 * 60 * 1000,
+    PRODUCT_DETAILS: 10 * 60 * 1000,
+    SEARCH_RESULTS: 3 * 60 * 1000,
+    CATEGORY_PRODUCTS: 4 * 60 * 1000,
+    SELLER_PRODUCTS: 2 * 60 * 1000,
+    STATISTICS: 10 * 60 * 1000,
+    POPULAR_SEARCHES: 60 * 60 * 1000,
   };
 
   // Cache key prefixes

@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { User } from '../users/entities/user/user.entity';
 import { CreateProductDto } from './dto/create-product.dto';
@@ -65,6 +66,7 @@ describe('ProductsController', () => {
     getFavoriteCount: jest.Mock;
     clearAllFavorites: jest.Mock;
     remove: jest.Mock;
+    findNearby: jest.Mock;
   };
 
   beforeEach(async () => {
@@ -82,6 +84,7 @@ describe('ProductsController', () => {
       getFavoriteCount: jest.fn(),
       clearAllFavorites: jest.fn(),
       remove: jest.fn(),
+      findNearby: jest.fn(),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -279,13 +282,22 @@ describe('ProductsController', () => {
     expect(productsService.clearAllFavorites).toHaveBeenCalledWith('user-1');
   });
 
-  it('getNearbyProducts parses limit and delegates to findAll with page 1', async () => {
+  it('getNearbyProducts parses coordinates and delegates to findNearby', async () => {
     await controller.getNearbyProducts('13.7', '100.5', '10', '15');
 
-    expect(productsService.findAll).toHaveBeenCalledWith({
-      page: 1,
-      limit: 15,
-    });
+    expect(productsService.findNearby).toHaveBeenCalledWith(
+      13.7,
+      100.5,
+      10,
+      15,
+    );
+  });
+
+  it('getNearbyProducts rejects missing or invalid coordinates', async () => {
+    await expect(
+      controller.getNearbyProducts('not-a-number', '100.5'),
+    ).rejects.toThrow(BadRequestException);
+    expect(productsService.findNearby).not.toHaveBeenCalled();
   });
 
   it('remove delegates with product id and current user id', async () => {

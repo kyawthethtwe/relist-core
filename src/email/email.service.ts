@@ -31,6 +31,16 @@ export class EmailService {
   async sendContactEmail(contactEmailDto: ContactEmailDto): Promise<void> {
     const from = this.configService.get<string>('SENDGRID_SENDER_EMAIL');
     const adminEmail = this.configService.get<string>('ADMIN_CONTACT_EMAIL');
+    // User-supplied values must be escaped: these emails are sent from our
+    // domain, so injected HTML would make convincing phishing content
+    const safeName = this.escapeHtml(contactEmailDto.name);
+    const safeEmail = this.escapeHtml(contactEmailDto.email);
+    const safeSubject = this.escapeHtml(contactEmailDto.subject);
+    const safeMessage = this.escapeHtml(contactEmailDto.message).replace(
+      /\n/g,
+      '<br>',
+    );
+
     const contactMsg = {
       to: adminEmail,
       from: from || '<default_sender@example.com>',
@@ -38,13 +48,13 @@ export class EmailService {
       subject: `Contact: ${contactEmailDto.subject}`,
       html: `
       <h2>New Contact Form Submission</h2>
-      <p><strong>Name:</strong> ${contactEmailDto.name}</p>
-      <p><strong>Email:</strong> ${contactEmailDto.email}</p>
-      <p><strong>Subject:</strong> ${contactEmailDto.subject}</p>
+      <p><strong>Name:</strong> ${safeName}</p>
+      <p><strong>Email:</strong> ${safeEmail}</p>
+      <p><strong>Subject:</strong> ${safeSubject}</p>
       <p><strong>Message:</strong></p>
-      <p>${contactEmailDto.message.replace(/\n/g, '<br>')}</p>
+      <p>${safeMessage}</p>
       <hr>
-      <p><em>Click reply to respond directly to ${contactEmailDto.name}</em></p>
+      <p><em>Click reply to respond directly to ${safeName}</em></p>
     `,
     };
 
@@ -54,10 +64,10 @@ export class EmailService {
       subject: 'We Received Your Message',
       html: `
       <h2>Thank you for contacting us!</h2>
-      <p>Hi ${contactEmailDto.name},</p>
+      <p>Hi ${safeName},</p>
       <p>We have received your message and will get back to you soon.</p>
       <p><strong>Your message:</strong></p>
-      <p>${contactEmailDto.message.replace(/\n/g, '<br>')}</p>
+      <p>${safeMessage}</p>
       <br>
       <p>Best regards,<br>SHE Team</p>
     `,
@@ -70,6 +80,15 @@ export class EmailService {
       console.error('Error sending email:', error);
       throw error;
     }
+  }
+
+  private escapeHtml(value: string): string {
+    return value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   async verifyCaptchaToken(

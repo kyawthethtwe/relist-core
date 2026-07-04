@@ -6,6 +6,7 @@ import {
   Param,
   Patch,
   Post,
+  Req,
   UploadedFile,
   UploadedFiles,
   UseInterceptors,
@@ -18,12 +19,17 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
+import { Request } from 'express';
 import { Public } from '../auth/decorators/public.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
-import { UserRole } from '../users/entities/user/user.entity';
+import { User, UserRole } from '../users/entities/user/user.entity';
 import { CreateImageDto } from './dto/create-image.dto';
 import { UpdateImageDto } from './dto/update-image.dto';
 import { ImagesService } from './images.service';
+
+interface AuthenticatedRequest extends Request {
+  user: User;
+}
 
 @ApiTags('Images')
 @Controller('images')
@@ -34,8 +40,9 @@ export class ImagesController {
    * Upload a single image
    */
   @Post('upload')
-  // @Roles(UserRole.SELLER, UserRole.ADMIN)
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(
+    FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024 } }),
+  )
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({ summary: 'Upload a single image' })
   @ApiConsumes('multipart/form-data')
@@ -51,16 +58,40 @@ export class ImagesController {
   async uploadImage(
     @UploadedFile() file: Express.Multer.File,
     @Body() createImageDto: CreateImageDto,
+    @Req() req: AuthenticatedRequest,
   ) {
+    await this.imagesService.assertCanManageEntityImages(
+      req.user,
+      createImageDto.entityType,
+      createImageDto.entityId,
+    );
     return this.imagesService.create(file, createImageDto);
+  }
+
+  /**
+   * Upload a 3D model file (.glb/.gltf); returns its hosted URL
+   */
+  @Post('upload/model')
+  @UseInterceptors(
+    FileInterceptor('model', { limits: { fileSize: 25 * 1024 * 1024 } }),
+  )
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Upload a 3D product model (.glb/.gltf)' })
+  @ApiConsumes('multipart/form-data')
+  @ApiResponse({ status: 201, description: 'Model uploaded successfully' })
+  @ApiResponse({ status: 400, description: 'Invalid model file' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  async uploadModel(@UploadedFile() file: Express.Multer.File) {
+    return this.imagesService.uploadModel(file);
   }
 
   /**
    * Upload multiple images
    */
   @Post('upload/multiple')
-  // @Roles(UserRole.SELLER, UserRole.ADMIN)
-  @UseInterceptors(FilesInterceptor('files', 10)) // Max 10 images per upload
+  @UseInterceptors(
+    FilesInterceptor('files', 10, { limits: { fileSize: 10 * 1024 * 1024 } }), // max 10 images, 10MB each
+  )
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({ summary: 'Upload multiple images' })
   @ApiConsumes('multipart/form-data')
@@ -76,7 +107,13 @@ export class ImagesController {
   async uploadMultipleImages(
     @UploadedFiles() files: Express.Multer.File[],
     @Body() createImageDto: CreateImageDto,
+    @Req() req: AuthenticatedRequest,
   ) {
+    await this.imagesService.assertCanManageEntityImages(
+      req.user,
+      createImageDto.entityType,
+      createImageDto.entityId,
+    );
     return this.imagesService.addMultipleImages(files, createImageDto);
   }
 
@@ -136,7 +173,6 @@ export class ImagesController {
    * Update image metadata
    */
   @Patch(':id')
-  // @Roles(UserRole.SELLER, UserRole.ADMIN)
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({ summary: 'Update image metadata' })
   @ApiResponse({
@@ -152,7 +188,14 @@ export class ImagesController {
   async update(
     @Param('id') id: string,
     @Body() updateImageDto: UpdateImageDto,
+    @Req() req: AuthenticatedRequest,
   ) {
+    const image = await this.imagesService.findOne(id);
+    await this.imagesService.assertCanManageEntityImages(
+      req.user,
+      image.entityType,
+      image.entityId,
+    );
     return this.imagesService.update(id, updateImageDto);
   }
 
@@ -160,7 +203,6 @@ export class ImagesController {
    * Delete an image
    */
   @Delete(':id')
-  // @Roles(UserRole.SELLER, UserRole.ADMIN)
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({ summary: 'Delete an image' })
   @ApiResponse({
@@ -173,7 +215,13 @@ export class ImagesController {
     description: 'Forbidden - Seller/Admin access required',
   })
   @ApiResponse({ status: 404, description: 'Image not found' })
-  async remove(@Param('id') id: string) {
+  async remove(@Param('id') id: string, @Req() req: AuthenticatedRequest) {
+    const image = await this.imagesService.findOne(id);
+    await this.imagesService.assertCanManageEntityImages(
+      req.user,
+      image.entityType,
+      image.entityId,
+    );
     await this.imagesService.remove(id);
     return { message: 'Image successfully deleted' };
   }

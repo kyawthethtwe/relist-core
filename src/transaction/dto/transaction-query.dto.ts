@@ -1,4 +1,13 @@
-import { IsOptional, IsEnum, IsUUID, IsDateString } from 'class-validator';
+import { Transform } from 'class-transformer';
+import {
+  IsOptional,
+  IsEnum,
+  IsUUID,
+  IsDateString,
+  IsNumber,
+  Max,
+  Min,
+} from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 import { TransactionStatus } from '../entities/transaction.entity';
 
@@ -55,6 +64,9 @@ export class TransactionQueryDto {
     default: 1,
   })
   @IsOptional()
+  @Transform(({ value }) => parseInt(String(value), 10))
+  @IsNumber()
+  @Min(1)
   page?: number = 1;
 
   @ApiProperty({
@@ -64,5 +76,9 @@ export class TransactionQueryDto {
     default: 10,
   })
   @IsOptional()
+  @Transform(({ value }) => parseInt(String(value), 10))
+  @IsNumber()
+  @Min(1)
+  @Max(100)
   limit?: number = 10;
 }

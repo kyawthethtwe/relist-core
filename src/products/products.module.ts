@@ -14,7 +14,7 @@ import { UserFavorite } from './entities/user-favorite.entity';
   imports: [
     TypeOrmModule.forFeature([Product, UserFavorite]),
     CacheModule.register({
-      ttl: 300, // 5 minutes default TTL
+      ttl: 5 * 60 * 1000, // 5 minutes default TTL (cache-manager v6 uses ms)
       max: 1000, // maximum number of items in cache
     }),
     ImagesModule,

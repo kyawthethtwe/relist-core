@@ -3,9 +3,17 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { DataSource, LessThan, Repository, UpdateResult } from 'typeorm';
+import {
+  DataSource,
+  In,
+  LessThan,
+  MoreThanOrEqual,
+  Repository,
+  UpdateResult,
+} from 'typeorm';
 import { Product } from '../products/entities/product.entity';
 import { StripeService } from '../stripe/stripe.service';
 import {
@@ -159,6 +167,7 @@ describe('TransactionService', () => {
     createPaymentIntent: jest.Mock;
     retrievePaymentIntent: jest.Mock;
     createRefund: jest.Mock;
+    cancelPaymentIntent: jest.Mock;
   };
   let queryRunner: {
     connect: jest.Mock;
@@ -231,6 +240,7 @@ describe('TransactionService', () => {
             createPaymentIntent: jest.fn(),
             retrievePaymentIntent: jest.fn(),
             createRefund: jest.fn(),
+            cancelPaymentIntent: jest.fn(),
           },
         },
         {
@@ -238,6 +248,10 @@ describe('TransactionService', () => {
           useValue: {
             createQueryRunner: jest.fn().mockReturnValue(queryRunner),
           },
+        },
+        {
+          provide: ConfigService,
+          useValue: { get: jest.fn() },
         },
       ],
     }).compile();
@@ -324,10 +338,8 @@ describe('TransactionService', () => {
       );
       expect(queryRunner.manager.update).toHaveBeenCalledWith(
         Product,
-        product.id,
-        {
-          quantity: 2,
-        },
+        { id: product.id, quantity: MoreThanOrEqual(2) },
+        { quantity: expect.any(Function) as unknown as () => string },
       );
       expect(queryRunner.manager.update).toHaveBeenCalledWith(
         Transaction,
@@ -385,13 +397,34 @@ describe('TransactionService', () => {
       ).rejects.toThrow(ForbiddenException);
     });
 
-    it('allows admin access', async () => {
+    it('allows admin access with the full buyer record', async () => {
       const tx = makeTransaction();
       transactionRepository.findOne?.mockResolvedValue(tx);
 
-      await expect(
-        service.findOne(tx.id, 'admin-id', UserRole.ADMIN),
-      ).resolves.toEqual(tx);
+      const result = await service.findOne(tx.id, 'admin-id', UserRole.ADMIN);
+
+      expect(result.id).toBe(tx.id);
+      expect(result.buyer).toEqual(tx.buyer);
+      expect(
+        (result as unknown as Record<string, unknown>).fulfillment,
+      ).toBeDefined();
+    });
+
+    it('trims the buyer to a display identity for seller viewers', async () => {
+      const tx = makeTransaction({
+        items: [makeTransactionItem({ sellerId: 'seller-1' })],
+      });
+      transactionRepository.findOne?.mockResolvedValue(tx);
+
+      const result = await service.findOne(tx.id, 'seller-1', UserRole.USER);
+
+      expect(result.buyer).toEqual({
+        id: tx.buyer.id,
+        name: tx.buyer.name,
+        avatarUrl: tx.buyer.avatarUrl,
+      });
+      // The seller keeps their own full record on their item
+      expect(result.items[0].seller).toEqual(tx.items[0].seller);
     });
   });
 
@@ -411,6 +444,65 @@ describe('TransactionService', () => {
         ),
       );
     });
+
+    it('issues a Stripe refund when moving COMPLETED to REFUNDED', async () => {
+      const completedTx = makeTransaction({
+        id: 'txn-1',
+        totalAmount: 100,
+        paymentIntentId: 'pi_done_123',
+        status: TransactionStatus.COMPLETED,
+      });
+      const refundedTx = makeTransaction({
+        ...completedTx,
+        status: TransactionStatus.REFUNDED,
+      });
+
+      jest
+        .spyOn(service, 'findOne')
+        .mockResolvedValueOnce(completedTx)
+        .mockResolvedValueOnce(refundedTx);
+      stripeService.createRefund.mockResolvedValue({
+        id: 're_admin_1',
+        amount: 10000,
+        status: 'succeeded',
+        reason: 'requested_by_customer',
+      });
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+
+      const result = await service.updateTransaction('txn-1', {
+        status: TransactionStatus.REFUNDED,
+        cancellationReason: 'admin refund',
+      });
+
+      expect(stripeService.createRefund).toHaveBeenCalledWith({
+        paymentId: 'pi_done_123',
+        amount: 10000,
+        reason: 'requested_by_customer',
+      });
+      expect(queryRunner.manager.update).toHaveBeenNthCalledWith(
+        1,
+        Transaction,
+        { id: 'txn-1', status: TransactionStatus.COMPLETED },
+        {
+          status: TransactionStatus.REFUNDED,
+          cancellationReason: 'admin refund',
+        },
+      );
+      expect(result.status).toBe(TransactionStatus.REFUNDED);
+    });
+
+    it('rejects REFUNDED transition when the transaction was never completed', async () => {
+      jest
+        .spyOn(service, 'findOne')
+        .mockResolvedValue(makeTransaction({ status: TransactionStatus.PAID }));
+
+      await expect(
+        service.updateTransaction('txn-1', {
+          status: TransactionStatus.REFUNDED,
+        }),
+      ).rejects.toThrow(BadRequestException);
+      expect(stripeService.createRefund).not.toHaveBeenCalled();
+    });
   });
 
   describe('createPaymentIntent', () => {
@@ -421,7 +513,7 @@ describe('TransactionService', () => {
         buyerId: 'buyer-1',
         paymentIntentId: undefined as unknown as string,
       });
-      jest.spyOn(service, 'findOne').mockResolvedValue(tx);
+      jest.spyOn(service, 'findOneEntity').mockResolvedValue(tx);
 
       await expect(
         service.createPaymentIntent(paymentIntentDto, 'another-user'),
@@ -438,7 +530,7 @@ describe('TransactionService', () => {
         items: [makeTransactionItem()],
         status: TransactionStatus.PENDING,
       });
-      jest.spyOn(service, 'findOne').mockResolvedValue(tx);
+      jest.spyOn(service, 'findOneEntity').mockResolvedValue(tx);
 
       stripeService.createCustomer.mockResolvedValue({ id: 'cus_123' });
       stripeService.createPaymentIntent.mockResolvedValue({
@@ -485,7 +577,7 @@ describe('TransactionService', () => {
         buyer,
         status: TransactionStatus.PENDING,
       });
-      jest.spyOn(service, 'findOne').mockResolvedValue(tx);
+      jest.spyOn(service, 'findOneEntity').mockResolvedValue(tx);
 
       stripeService.createPaymentIntent.mockResolvedValue({
         id: 'pi_123',
@@ -672,7 +764,7 @@ describe('TransactionService', () => {
       expect(result.status).toBe(TransactionStatus.CANCELLED);
     });
 
-    it('refunds paid transaction before marking refunded', async () => {
+    it('marks refunded, then refunds and records refund metadata', async () => {
       const item = makeTransactionItem({
         transactionId: 'txn-1',
         productId: 'product-1',
@@ -701,9 +793,7 @@ describe('TransactionService', () => {
         status: 'succeeded',
         reason: 'requested_by_customer',
       });
-      queryRunner.manager.update
-        .mockResolvedValueOnce(toUpdateResult(1))
-        .mockResolvedValueOnce(toUpdateResult(1));
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
       queryRunner.manager.increment.mockResolvedValue(toUpdateResult(1));
 
       await service.cancelTransaction(
@@ -722,17 +812,16 @@ describe('TransactionService', () => {
         [
           unknown,
           unknown,
-          { status: TransactionStatus; paymentMetadata?: string },
+          { status?: TransactionStatus; paymentMetadata?: string },
         ]
       >;
-      const firstUpdatePayload = updateCalls[0][2] as {
-        status: TransactionStatus;
-        paymentMetadata?: string;
-      };
-      expect(firstUpdatePayload.status).toBe(TransactionStatus.REFUNDED);
-      const metadata = JSON.parse(
-        firstUpdatePayload.paymentMetadata ?? '{}',
-      ) as {
+      // First update flips the status under the atomic guard...
+      expect(updateCalls[0][2].status).toBe(TransactionStatus.REFUNDED);
+      // ...and the refund metadata is written after the refund succeeds
+      const metadataPayload = updateCalls.find(
+        (call) => call[2].paymentMetadata,
+      )?.[2];
+      const metadata = JSON.parse(metadataPayload?.paymentMetadata ?? '{}') as {
         refund?: { id?: string; amount?: number };
       };
       expect(metadata.refund?.id).toBe('re_123');
@@ -753,6 +842,144 @@ describe('TransactionService', () => {
           'Cannot cancel a paid transaction without payment intent ID',
         ),
       );
+    });
+  });
+
+  describe('updateTransactionItem', () => {
+    it('allows a seller to ship a paid item directly and auto-sets shippedAt', async () => {
+      const paidItem = makeTransactionItem({
+        id: 'item-1',
+        sellerId: 'seller-1',
+        status: ItemStatus.PAID,
+      });
+      const shippedItem = makeTransactionItem({
+        ...paidItem,
+        status: ItemStatus.SHIPPED,
+      });
+
+      transactionItemRepository.findOne
+        ?.mockResolvedValueOnce(paidItem)
+        .mockResolvedValueOnce(shippedItem);
+      transactionItemRepository.update?.mockResolvedValue(toUpdateResult(1));
+      // Not all items delivered, so the parent transaction stays as-is
+      transactionItemRepository.find?.mockResolvedValue([shippedItem]);
+
+      const result = await service.updateTransactionItem('item-1', 'seller-1', {
+        status: ItemStatus.SHIPPED,
+        trackingNumber: 'TH123',
+        shippingMethod: 'Grab Express',
+      });
+
+      expect(transactionItemRepository.update).toHaveBeenCalledWith(
+        'item-1',
+        expect.objectContaining({
+          status: ItemStatus.SHIPPED,
+          trackingNumber: 'TH123',
+          shippingMethod: 'Grab Express',
+          shippedAt: expect.any(String) as unknown as string,
+        }),
+      );
+      expect(result?.status).toBe(ItemStatus.SHIPPED);
+    });
+
+    it('rejects invalid item transitions', async () => {
+      const paidItem = makeTransactionItem({
+        id: 'item-1',
+        sellerId: 'seller-1',
+        status: ItemStatus.PAID,
+      });
+      transactionItemRepository.findOne?.mockResolvedValue(paidItem);
+
+      await expect(
+        service.updateTransactionItem('item-1', 'seller-1', {
+          status: ItemStatus.DELIVERED,
+        }),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Invalid item status transition from paid to delivered',
+        ),
+      );
+    });
+
+    it('moves the parent to SHIPPING when only some items have shipped', async () => {
+      const shippedItem = makeTransactionItem({
+        id: 'item-1',
+        sellerId: 'seller-1',
+        status: ItemStatus.PAID,
+      });
+      transactionItemRepository.findOne
+        ?.mockResolvedValueOnce(shippedItem)
+        .mockResolvedValueOnce(
+          makeTransactionItem({ ...shippedItem, status: ItemStatus.SHIPPED }),
+        );
+      transactionItemRepository.update?.mockResolvedValue(toUpdateResult(1));
+      // One item shipped, another seller's item still paid
+      transactionItemRepository.find?.mockResolvedValue([
+        makeTransactionItem({ id: 'item-1', status: ItemStatus.SHIPPED }),
+        makeTransactionItem({
+          id: 'item-2',
+          sellerId: 'seller-2',
+          status: ItemStatus.PAID,
+        }),
+      ]);
+
+      await service.updateTransactionItem('item-1', 'seller-1', {
+        status: ItemStatus.SHIPPED,
+      });
+
+      expect(transactionRepository.update).toHaveBeenCalledWith(
+        {
+          id: 'txn-1',
+          status: In([TransactionStatus.PAID, TransactionStatus.SHIPPING]),
+        },
+        { status: TransactionStatus.SHIPPING },
+      );
+    });
+
+    it('completes the parent when all non-cancelled items are delivered', async () => {
+      const shippedItem = makeTransactionItem({
+        id: 'item-1',
+        sellerId: 'seller-1',
+        status: ItemStatus.SHIPPED,
+      });
+      transactionItemRepository.findOne
+        ?.mockResolvedValueOnce(shippedItem)
+        .mockResolvedValueOnce(
+          makeTransactionItem({ ...shippedItem, status: ItemStatus.DELIVERED }),
+        );
+      transactionItemRepository.update?.mockResolvedValue(toUpdateResult(1));
+      // Cancelled items must not block completion
+      transactionItemRepository.find?.mockResolvedValue([
+        makeTransactionItem({ id: 'item-1', status: ItemStatus.DELIVERED }),
+        makeTransactionItem({ id: 'item-2', status: ItemStatus.CANCELLED }),
+      ]);
+
+      await service.updateTransactionItem('item-1', 'seller-1', {
+        status: ItemStatus.DELIVERED,
+      });
+
+      expect(transactionRepository.update).toHaveBeenCalledWith(
+        {
+          id: 'txn-1',
+          status: In([TransactionStatus.PAID, TransactionStatus.SHIPPING]),
+        },
+        { status: TransactionStatus.COMPLETED },
+      );
+    });
+
+    it('blocks sellers from updating items they do not own', async () => {
+      const paidItem = makeTransactionItem({
+        id: 'item-1',
+        sellerId: 'seller-1',
+        status: ItemStatus.PAID,
+      });
+      transactionItemRepository.findOne?.mockResolvedValue(paidItem);
+
+      await expect(
+        service.updateTransactionItem('item-1', 'someone-else', {
+          status: ItemStatus.SHIPPED,
+        }),
+      ).rejects.toThrow(ForbiddenException);
     });
   });
 
@@ -819,6 +1046,45 @@ describe('TransactionService', () => {
 
       expect(queryRunner.manager.increment).not.toHaveBeenCalled();
       expect(queryRunner.manager.update).toHaveBeenCalledTimes(1);
+      expect(stripeService.cancelPaymentIntent).not.toHaveBeenCalled();
+    });
+
+    it('cancels the Stripe payment intent of an expired transaction', async () => {
+      const expiredPendingTx = makeTransaction({
+        id: 'txn-1',
+        status: TransactionStatus.PENDING,
+        paymentIntentId: 'pi_expired_123',
+        expiresAt: new Date('2020-01-01T00:00:00.000Z'),
+        items: [makeTransactionItem({ transactionId: 'txn-1' })],
+      });
+      transactionRepository.find?.mockResolvedValue([expiredPendingTx]);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      queryRunner.manager.increment.mockResolvedValue(toUpdateResult(1));
+
+      await service.expirePendingTransactions();
+
+      expect(stripeService.cancelPaymentIntent).toHaveBeenCalledWith(
+        'pi_expired_123',
+      );
+    });
+
+    it('continues expiring even when the Stripe cancellation fails', async () => {
+      const expiredPendingTx = makeTransaction({
+        id: 'txn-1',
+        status: TransactionStatus.PENDING,
+        paymentIntentId: 'pi_gone_123',
+        expiresAt: new Date('2020-01-01T00:00:00.000Z'),
+        items: [makeTransactionItem({ transactionId: 'txn-1' })],
+      });
+      transactionRepository.find?.mockResolvedValue([expiredPendingTx]);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      queryRunner.manager.increment.mockResolvedValue(toUpdateResult(1));
+      stripeService.cancelPaymentIntent.mockRejectedValue(
+        new Error('intent already canceled'),
+      );
+
+      await expect(service.expirePendingTransactions()).resolves.not.toThrow();
+      expect(queryRunner.commitTransaction).toHaveBeenCalledTimes(1);
     });
   });
 });

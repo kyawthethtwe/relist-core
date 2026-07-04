@@ -1,10 +1,13 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
+import { Product } from '../products/entities/product.entity';
+import { User, UserRole } from '../users/entities/user/user.entity';
 import { CloudinaryService } from '../cloudinary/cloudinary.service';
 import { CreateImageDto } from './dto/create-image.dto';
 import { UpdateImageDto } from './dto/update-image.dto';
@@ -15,8 +18,76 @@ export class ImagesService {
   constructor(
     @InjectRepository(Image)
     private readonly imageRepository: Repository<Image>,
+    @InjectRepository(Product)
+    private readonly productRepository: Repository<Product>,
     private readonly cloudinaryService: CloudinaryService,
   ) {}
+
+  // Authorization for HTTP callers: only the owner of the target entity (or
+  // an admin) may add, update, or delete its images. Internal service-to-
+  // service calls (products, categories) authorize before calling.
+  async assertCanManageEntityImages(
+    user: Pick<User, 'id' | 'role'>,
+    entityType: string,
+    entityId: string,
+  ): Promise<void> {
+    if (user.role === UserRole.ADMIN) {
+      return;
+    }
+
+    if (entityType === 'product') {
+      const product = await this.productRepository.findOne({
+        where: { id: entityId },
+        select: ['id', 'sellerId'],
+      });
+      if (!product) {
+        throw new NotFoundException(`Product with ID "${entityId}" not found`);
+      }
+      if (product.sellerId !== user.id) {
+        throw new ForbiddenException(
+          'You can only manage images of your own products',
+        );
+      }
+      return;
+    }
+
+    if (entityType === 'profile') {
+      if (entityId !== user.id) {
+        throw new ForbiddenException(
+          'You can only manage your own profile images',
+        );
+      }
+      return;
+    }
+
+    throw new ForbiddenException(
+      'Only admins can manage images for this entity type',
+    );
+  }
+
+  // Upload a 3D model file (.glb/.gltf) to Cloudinary and return its URL.
+  // Models are uploaded before the product exists, so ownership is simply
+  // "any authenticated user"; the file is not tracked in the image table.
+  async uploadModel(file: Express.Multer.File): Promise<{ url: string }> {
+    if (!file) {
+      throw new BadRequestException('No model file provided');
+    }
+    const allowedExtensions = ['.glb', '.gltf'];
+    const name = file.originalname.toLowerCase();
+    if (!allowedExtensions.some((ext) => name.endsWith(ext))) {
+      throw new BadRequestException('Model must be a .glb or .gltf file');
+    }
+    const maxBytes = 25 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      throw new BadRequestException('Model file must be 25MB or smaller');
+    }
+
+    const result = await this.cloudinaryService.uploadImage(file, {
+      folder: 'models',
+      resource_type: 'raw',
+    });
+    return { url: result.secure_url };
+  }
 
   //Upload and create a new image
   async create(

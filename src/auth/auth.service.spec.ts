@@ -48,6 +48,7 @@ describe('AuthService', () => {
   let service: AuthService;
   let usersService: {
     findByEmail: jest.Mock;
+    findByEmailWithPassword: jest.Mock;
     create: jest.Mock;
     findById: jest.Mock;
     updatePassword: jest.Mock;
@@ -64,6 +65,7 @@ describe('AuthService', () => {
   beforeEach(async () => {
     usersService = {
       findByEmail: jest.fn(),
+      findByEmailWithPassword: jest.fn(),
       create: jest.fn(),
       findById: jest.fn(),
       updatePassword: jest.fn(),
@@ -133,7 +135,7 @@ describe('AuthService', () => {
       const hashed = await bcrypt.hash(password, 10);
       const user = makeUser({ password: hashed });
       cacheManager.get.mockResolvedValue(0);
-      usersService.findByEmail.mockResolvedValue(user);
+      usersService.findByEmailWithPassword.mockResolvedValue(user);
 
       const result = await service.validateUser(user.email, password);
 
@@ -154,7 +156,7 @@ describe('AuthService', () => {
     it('increments login attempts and returns null on invalid credentials', async () => {
       const user = makeUser({ password: await bcrypt.hash('Strong1!', 10) });
       cacheManager.get.mockResolvedValueOnce(0).mockResolvedValueOnce(0);
-      usersService.findByEmail.mockResolvedValue(user);
+      usersService.findByEmailWithPassword.mockResolvedValue(user);
 
       const result = await service.validateUser(user.email, 'Wrong1!');
 
@@ -162,7 +164,7 @@ describe('AuthService', () => {
       expect(cacheManager.set).toHaveBeenCalledWith(
         `login_attempts:${user.email}`,
         1,
-        15 * 60,
+        15 * 60 * 1000,
       );
     });
   });
@@ -179,7 +181,7 @@ describe('AuthService', () => {
       expect(cacheManager.set).toHaveBeenCalledWith(
         `refresh_token:${user.id}`,
         'refresh-token',
-        '7d',
+        7 * 24 * 60 * 60 * 1000,
       );
       expect(result).toEqual({
         access_token: 'access-token',
@@ -334,14 +336,12 @@ describe('AuthService', () => {
       ];
       expect(key).toBe(`password_reset:${user.email}`);
       expect(typeof value).toBe('string');
-      expect(ttl).toBe(3600);
+      expect(ttl).toBe(60 * 60 * 1000);
       expect(emailService.sendEmail).toHaveBeenCalledTimes(1);
 
-      const payload = emailService.sendEmail.mock.calls[0]?.[0] as {
-        to: string;
-        subject: string;
-        html: string;
-      };
+      const [payload] = emailService.sendEmail.mock.calls[0] as [
+        { to: string; subject: string; html: string },
+      ];
       expect(payload.to).toBe(user.email);
       expect(payload.subject).toBe('Reset your ReVibe password');
       expect(payload.html).toContain('/auth/reset-password?token=');
@@ -362,9 +362,9 @@ describe('AuthService', () => {
       });
 
       await service.requestPasswordReset('user@test.com');
-      const payload = emailService.sendEmail.mock.calls[0]?.[0] as {
-        html: string;
-      };
+      const [payload] = emailService.sendEmail.mock.calls[0] as [
+        { html: string },
+      ];
       expect(payload.html).toContain('Use this token to reset your password:');
     });
   });

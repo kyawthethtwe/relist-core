@@ -4,7 +4,9 @@ export class AddCategorySlug1768520123456 implements MigrationInterface {
   name = 'AddCategorySlug1768520123456';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
-    await queryRunner.query(`ALTER TABLE "category" ADD "slug" character varying`);
+    await queryRunner.query(
+      `ALTER TABLE "category" ADD "slug" character varying`,
+    );
     await queryRunner.query(`
       WITH normalized AS (
         SELECT
@@ -30,8 +32,12 @@ export class AddCategorySlug1768520123456 implements MigrationInterface {
       FROM numbered n
       WHERE c.id = n.id
     `);
-    await queryRunner.query(`ALTER TABLE "category" ALTER COLUMN "slug" SET NOT NULL`);
-    await queryRunner.query(`CREATE UNIQUE INDEX "IDX_category_slug" ON "category" ("slug")`);
+    await queryRunner.query(
+      `ALTER TABLE "category" ALTER COLUMN "slug" SET NOT NULL`,
+    );
+    await queryRunner.query(
+      `CREATE UNIQUE INDEX "IDX_category_slug" ON "category" ("slug")`,
+    );
   }
 
   public async down(queryRunner: QueryRunner): Promise<void> {

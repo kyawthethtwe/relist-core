@@ -72,8 +72,11 @@ export class TransactionController {
   })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({ status: 403, description: 'Forbidden' })
-  findAll(@Query(ValidationPipe) query: TransactionQueryDto) {
-    return this.transactionService.findAll(query);
+  findAll(
+    @Query(ValidationPipe) query: TransactionQueryDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.transactionService.findAll(query, req.user.id, req.user.role);
   }
 
   // Get current user's purchases
@@ -91,7 +94,11 @@ export class TransactionController {
     @Query(ValidationPipe) query: TransactionQueryDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    return this.transactionService.findAll({ ...query, buyerId: req.user.id });
+    return this.transactionService.findAll(
+      { ...query, buyerId: req.user.id },
+      req.user.id,
+      req.user.role,
+    );
   }
 
   // Get current user's sales
@@ -109,7 +116,11 @@ export class TransactionController {
     @Query(ValidationPipe) query: TransactionQueryDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    return this.transactionService.findAll({ ...query, sellerId: req.user.id });
+    return this.transactionService.findAll(
+      { ...query, sellerId: req.user.id },
+      req.user.id,
+      req.user.role,
+    );
   }
 
   // Get current user's transaction items (as seller)

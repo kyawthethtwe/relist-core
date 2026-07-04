@@ -49,7 +49,6 @@ export class AuthController {
   @ApiOperation({ summary: 'User login' })
   @ApiResponse({ status: 200, description: 'Login successful' })
   @ApiResponse({ status: 401, description: 'Invalid credentials' })
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
   async login(
     @Req() req: RequestWithUser,
     @Body() loginDto: LoginDto,

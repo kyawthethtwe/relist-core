@@ -1,5 +1,5 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { TransactionStatus } from '../entities/transaction-item.entity';
+import { TransactionStatus } from '../entities/transaction.entity';
 
 export class TransactionItemResponseDto {
   @ApiProperty()

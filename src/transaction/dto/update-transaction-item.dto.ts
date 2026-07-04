@@ -47,13 +47,4 @@ export class UpdateTransactionItemDto {
   @IsOptional()
   @IsDateString()
   deliveredAt?: string;
-
-  @ApiProperty({
-    description: 'Seller notes about shipping',
-    example: 'Shipped via Grab, driver contact: 0812345678',
-    required: false,
-  })
-  @IsOptional()
-  @IsString()
-  sellerNotes?: string;
 }

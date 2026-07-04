@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { CloudinaryService } from '../cloudinary/cloudinary.service';
+import { Product } from '../products/entities/product.entity';
 import { Image } from './entities/image.entity';
 import { ImagesService } from './images.service';
 
@@ -30,6 +31,10 @@ describe('ImagesService', () => {
         {
           provide: getRepositoryToken(Image),
           useValue: imageRepositoryMock,
+        },
+        {
+          provide: getRepositoryToken(Product),
+          useValue: { findOne: jest.fn() },
         },
         {
           provide: CloudinaryService,

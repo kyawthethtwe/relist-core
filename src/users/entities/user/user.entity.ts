@@ -44,7 +44,9 @@ export class User {
   @Column({ type: 'jsonb', nullable: true })
   address: UserAddress;
 
-  @Column({ nullable: true })
+  // Excluded from queries by default so joined seller/buyer relations never
+  // serialize the hash; auth flows must select it explicitly.
+  @Column({ nullable: true, select: false })
   password: string;
 
   @Column()

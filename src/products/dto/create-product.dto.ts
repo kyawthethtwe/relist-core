@@ -1,11 +1,14 @@
+import { BadRequestException } from '@nestjs/common';
 import { Transform } from 'class-transformer';
 import {
   IsBoolean,
   IsDateString,
   IsEnum,
   IsNumber,
+  IsObject,
   IsOptional,
   IsString,
+  IsUrl,
   Max,
   Min,
 } from 'class-validator';
@@ -18,7 +21,7 @@ export class CreateProductDto {
   @IsString()
   description: string;
 
-  @Transform(({ value }) => parseFloat(value))
+  @Transform(({ value }) => parseFloat(String(value)))
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   price: number;
@@ -30,7 +33,18 @@ export class CreateProductDto {
   @IsEnum(ProductStatus)
   status?: ProductStatus;
 
+  // Arrives as a JSON string from multipart forms; parse it so the jsonb
+  // column stores an object instead of a double-encoded string
   @IsOptional()
+  @Transform(({ value }): unknown => {
+    if (typeof value !== 'string') return value;
+    try {
+      return JSON.parse(value);
+    } catch {
+      throw new BadRequestException('attributes must be valid JSON');
+    }
+  })
+  @IsObject()
   attributes?: Record<string, any>;
 
   @IsOptional()
@@ -38,12 +52,12 @@ export class CreateProductDto {
   location?: string;
 
   @IsOptional()
-  @Transform(({ value }) => parseFloat(value) || undefined)
+  @Transform(({ value }) => parseFloat(String(value)) || undefined)
   @IsNumber()
   latitude?: number;
 
   @IsOptional()
-  @Transform(({ value }) => parseFloat(value) || undefined)
+  @Transform(({ value }) => parseFloat(String(value)) || undefined)
   @IsNumber()
   longitude?: number;
 
@@ -56,13 +70,13 @@ export class CreateProductDto {
   isNegotiable?: boolean;
 
   @IsOptional()
-  @Transform(({ value }) => parseInt(value, 10) || undefined)
+  @Transform(({ value }) => parseInt(String(value), 10) || undefined)
   @IsNumber()
   @Min(1)
   quantity?: number;
 
   @IsOptional()
-  @Transform(({ value }) => parseFloat(value) || undefined)
+  @Transform(({ value }) => parseFloat(String(value)) || undefined)
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   originalPrice?: number;
@@ -76,7 +90,7 @@ export class CreateProductDto {
   model?: string;
 
   @IsOptional()
-  @Transform(({ value }) => parseInt(value, 10) || undefined)
+  @Transform(({ value }) => parseInt(String(value), 10) || undefined)
   @IsNumber()
   @Min(1900)
   @Max(new Date().getFullYear())
@@ -103,4 +117,8 @@ export class CreateProductDto {
   @IsOptional()
   @IsDateString()
   availableUntil?: Date;
+
+  @IsOptional()
+  @IsUrl({ require_tld: false })
+  modelUrl?: string;
 }
