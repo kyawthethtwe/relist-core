@@ -190,10 +190,14 @@ export class AuthController {
   }
 
   private getCookieOptions(maxAge: number): CookieOptions {
+    // In production the API and frontend live on different origins, and
+    // browsers only send cross-site cookies with SameSite=None + Secure.
+    // Locally (http) Secure cookies would be dropped, so keep Lax there.
+    const isProduction = this.configService.get('NODE_ENV') === 'production';
     return {
       httpOnly: true,
-      secure: this.configService.get('NODE_ENV') === 'production',
-      sameSite: 'lax',
+      secure: isProduction,
+      sameSite: isProduction ? 'none' : 'lax',
       path: '/',
       maxAge,
     };
