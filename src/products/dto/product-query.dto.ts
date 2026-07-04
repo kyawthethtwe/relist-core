@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { Transform } from 'class-transformer';
 import {
   IsBoolean,
@@ -13,13 +14,13 @@ import { ProductCondition, ProductStatus } from '../entities/product.entity';
 
 export class ProductQueryDto {
   @IsOptional()
-  @Transform(({ value }) => parseInt(value))
+  @Transform(({ value }) => parseInt(String(value)))
   @IsNumber()
   @Min(1)
   page?: number = 1;
 
   @IsOptional()
-  @Transform(({ value }) => parseInt(value))
+  @Transform(({ value }) => parseInt(String(value)))
   @IsNumber()
   @Min(1)
   @Max(100)
@@ -42,13 +43,13 @@ export class ProductQueryDto {
   condition?: ProductCondition;
 
   @IsOptional()
-  @Transform(({ value }) => parseFloat(value))
+  @Transform(({ value }) => parseFloat(String(value)))
   @IsNumber()
   @Min(0)
   minPrice?: number;
 
   @IsOptional()
-  @Transform(({ value }) => parseFloat(value))
+  @Transform(({ value }) => parseFloat(String(value)))
   @IsNumber()
   @Min(0)
   maxPrice?: number;
@@ -79,7 +80,7 @@ export class ProductQueryDto {
     if (value === 'true') return true;
     if (value === 'false') return false;
     if (typeof value === 'boolean') return value;
-    throw new Error('Invalid boolean value');
+    throw new BadRequestException('favorited must be a boolean');
   })
   favorited?: boolean;
 
@@ -89,7 +90,7 @@ export class ProductQueryDto {
     if (value === 'true') return true;
     if (value === 'false') return false;
     if (typeof value === 'boolean') return value;
-    throw new Error('Invalid boolean value');
+    throw new BadRequestException('includeImages must be a boolean');
   })
-  includeImages?: boolean = false;
+  includeImages?: boolean = true;
 }

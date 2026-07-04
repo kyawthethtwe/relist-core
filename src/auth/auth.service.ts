@@ -19,8 +19,10 @@ import { RefreshTokenPayload } from './interfaces/jwt-payload.interface';
 @Injectable()
 export class AuthService {
   private readonly MAX_LOGIN_ATTEMPTS = 5;
-  private readonly LOGIN_ATTEMPT_WINDOW = 15 * 60; // 15 minutes in seconds
-  private readonly PASSWORD_RESET_EXPIRY = 3600; // 1 hour in seconds
+  // cache-manager v6 TTLs are in milliseconds
+  private readonly LOGIN_ATTEMPT_WINDOW = 15 * 60 * 1000; // 15 minutes
+  private readonly PASSWORD_RESET_EXPIRY = 60 * 60 * 1000; // 1 hour
+  private readonly DEFAULT_REFRESH_TOKEN_TTL = 7 * 24 * 60 * 60 * 1000; // 7 days
 
   constructor(
     private usersService: UsersService,
@@ -41,8 +43,8 @@ export class AuthService {
       );
     }
 
-    const user = await this.usersService.findByEmail(email);
-    if (user && (await bcrypt.compare(pass, user.password))) {
+    const user = await this.usersService.findByEmailWithPassword(email);
+    if (user?.password && (await bcrypt.compare(pass, user.password))) {
       await this.resetLoginAttempts(email);
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { password, ...result } = user;
@@ -63,7 +65,7 @@ export class AuthService {
     await this.cacheManager.set(
       `refresh_token:${user.id}`,
       refreshToken,
-      this.configService.get('REFRESH_TOKEN_EXPIRES_IN'),
+      this.getRefreshTokenTtlMs(),
     );
 
     return {
@@ -74,6 +76,9 @@ export class AuthService {
         email: user.email,
         name: user.name,
         role: user.role,
+        phone: user.phone,
+        avatarUrl: user.avatarUrl,
+        address: user.address,
       },
     };
   }
@@ -152,9 +157,32 @@ export class AuthService {
       this.PASSWORD_RESET_EXPIRY,
     );
 
-    // TODO: Send email with reset token
-    // This would typically integrate with an email service
-    console.log(`Password reset token for ${email}: ${resetToken}`);
+    const appUrl = this.getPrimaryAppUrl();
+    const resetUrl = appUrl
+      ? `${appUrl}/auth/reset-password?token=${encodeURIComponent(resetToken)}&email=${encodeURIComponent(email)}`
+      : null;
+
+    await this.emailService
+      .sendEmail({
+        to: email,
+        subject: 'Reset your ReVibe password',
+        html: `
+          <h1>Password Reset Request</h1>
+          <p>We received a request to reset your password.</p>
+          ${
+            resetUrl
+              ? `<p><a href="${resetUrl}">Click here to reset your password</a></p>`
+              : `<p>Use this token to reset your password: <strong>${resetToken}</strong></p>`
+          }
+          <p>This link/token expires in 1 hour.</p>
+          <p>If you did not request this, you can safely ignore this email.</p>
+        `,
+      })
+      .catch((error: unknown) => {
+        const message =
+          error instanceof Error ? error.message : JSON.stringify(error ?? {});
+        console.error('Failed to send password reset email:', message);
+      });
   }
 
   async resetPassword(
@@ -264,7 +292,8 @@ export class AuthService {
   }
 
   private async sendWelcomeEmail(user: User): Promise<void> {
-    const appUrl = this.configService.get<string>('APP_URL') || '';
+    // APP_URL can be a comma-separated origin list; link to the primary one
+    const appUrl = this.getPrimaryAppUrl() || '';
     const subject = 'Welcome to Second-Hand Exchange';
     const verificationHint = appUrl
       ? `<p>You can start exploring right away at <a href="${appUrl}">${appUrl}</a>.</p>`
@@ -280,5 +309,42 @@ export class AuthService {
         <p>If you did not sign up, please ignore this email.</p>
       `,
     });
+  }
+
+  // REFRESH_TOKEN_EXPIRES_IN is a JWT duration string like '7d'; the cache
+  // TTL must be a number of milliseconds.
+  private getRefreshTokenTtlMs(): number {
+    const value = this.configService.get<string>('REFRESH_TOKEN_EXPIRES_IN');
+    if (!value) return this.DEFAULT_REFRESH_TOKEN_TTL;
+
+    const directNumber = Number(value);
+    if (!Number.isNaN(directNumber) && directNumber > 0) {
+      return directNumber * 1000; // bare numbers are seconds (JWT convention)
+    }
+
+    const match = /^(\d+)\s*([smhd])$/i.exec(value.trim());
+    if (!match) return this.DEFAULT_REFRESH_TOKEN_TTL;
+
+    const amount = Number(match[1]);
+    const multipliers: Record<string, number> = {
+      s: 1000,
+      m: 60_000,
+      h: 3_600_000,
+      d: 86_400_000,
+    };
+    return amount * multipliers[match[2].toLowerCase()];
+  }
+
+  private getPrimaryAppUrl(): string | null {
+    const raw = this.configService.get<string>('APP_URL');
+    if (!raw) return null;
+
+    const primary = raw
+      .split(',')
+      .map((value) => value.trim())
+      .find(Boolean);
+
+    if (!primary) return null;
+    return primary.endsWith('/') ? primary.slice(0, -1) : primary;
   }
 }

@@ -72,8 +72,11 @@ export class TransactionController {
   })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({ status: 403, description: 'Forbidden' })
-  findAll(@Query(ValidationPipe) query: TransactionQueryDto) {
-    return this.transactionService.findAll(query);
+  findAll(
+    @Query(ValidationPipe) query: TransactionQueryDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.transactionService.findAll(query, req.user.id, req.user.role);
   }
 
   // Get current user's purchases
@@ -91,7 +94,11 @@ export class TransactionController {
     @Query(ValidationPipe) query: TransactionQueryDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    return this.transactionService.findAll({ ...query, buyerId: req.user.id });
+    return this.transactionService.findAll(
+      { ...query, buyerId: req.user.id },
+      req.user.id,
+      req.user.role,
+    );
   }
 
   // Get current user's sales
@@ -109,7 +116,11 @@ export class TransactionController {
     @Query(ValidationPipe) query: TransactionQueryDto,
     @Req() req: AuthenticatedRequest,
   ) {
-    return this.transactionService.findAll({ ...query, sellerId: req.user.id });
+    return this.transactionService.findAll(
+      { ...query, sellerId: req.user.id },
+      req.user.id,
+      req.user.role,
+    );
   }
 
   // Get current user's transaction items (as seller)
@@ -173,8 +184,9 @@ export class TransactionController {
   // PATCH /transaction/:id
   @Patch(':id')
   @UseGuards(JwtAuthGuard)
+  @Roles(UserRole.ADMIN)
   @ApiBearerAuth('JWT-auth')
-  @ApiOperation({ summary: 'Update transaction' })
+  @ApiOperation({ summary: 'Update transaction (admin only)' })
   @ApiResponse({
     status: 200,
     description: 'Transaction updated successfully',
@@ -252,11 +264,16 @@ export class TransactionController {
     description: 'Payment intent created successfully',
   })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   createPaymentIntent(
     @Body(ValidationPipe) createPaymentIntentDto: CreatePaymentIntentDto,
+    @Req() req: AuthenticatedRequest,
   ) {
-    return this.transactionService.createPaymentIntent(createPaymentIntentDto);
+    return this.transactionService.createPaymentIntent(
+      createPaymentIntentDto,
+      req.user.id,
+    );
   }
 
   // POST /transaction/confirm-payment/:transactionId
@@ -269,15 +286,18 @@ export class TransactionController {
     description: 'Payment confirmed successfully',
   })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
   @ApiResponse({ status: 404, description: 'Transaction not found' })
   confirmPayment(
     @Param('transactionId') transactionId: string,
     @Body('paymentIntentId') paymentIntentId: string,
+    @Req() req: AuthenticatedRequest,
     // @Body('paymentMetadata') paymentMetadata?: any,
   ) {
     return this.transactionService.confirmPayment(
       transactionId,
       paymentIntentId,
+      req.user.id,
       // paymentMetadata,
     );
   }

@@ -54,19 +54,15 @@ export class CategoryService {
     const normalizedCategories = await Promise.all(
       categories.map((category) => this.ensureSlug(category)),
     );
-    const categoriesWithImages = await Promise.all(
-      normalizedCategories.map(async (category) => {
-        const images = await this.imagesService.findByEntity(
-          category.id,
-          'category',
-        );
-        return {
-          ...category,
-          images,
-        };
-      }),
+    // Batch-fetch images to avoid one query per category
+    const imagesByCategoryId = await this.imagesService.findByEntities(
+      normalizedCategories.map((category) => category.id),
+      'category',
     );
-    return categoriesWithImages;
+    return normalizedCategories.map((category) => ({
+      ...category,
+      images: imagesByCategoryId.get(category.id) || [],
+    }));
   }
 
   // find a category by ID
@@ -94,7 +90,10 @@ export class CategoryService {
     const category = await this.findOne(id);
     let nextSlug = category.slug;
     if (updateCategoryDto.name && updateCategoryDto.name !== category.name) {
-      nextSlug = await this.generateUniqueSlug(updateCategoryDto.name, category.id);
+      nextSlug = await this.generateUniqueSlug(
+        updateCategoryDto.name,
+        category.id,
+      );
     }
 
     // Update properties from DTO
@@ -184,7 +183,10 @@ export class CategoryService {
     return candidate;
   }
 
-  private async isSlugTaken(slug: string, excludeId?: string): Promise<boolean> {
+  private async isSlugTaken(
+    slug: string,
+    excludeId?: string,
+  ): Promise<boolean> {
     const queryBuilder = this.categoryRepository
       .createQueryBuilder('category')
       .where('category.slug = :slug', { slug });

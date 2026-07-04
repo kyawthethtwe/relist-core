@@ -16,7 +16,7 @@ import { EmailModule } from 'src/email/email.module';
     EmailModule,
     CacheModule.register({
       isGlobal: true,
-      ttl: 60 * 60 * 24, // 24 hours
+      ttl: 24 * 60 * 60 * 1000, // 24 hours (cache-manager v6 TTLs are in ms)
     }),
     JwtModule.registerAsync({
       imports: [ConfigModule],

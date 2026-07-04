@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -49,7 +50,9 @@ export class ProductsController {
   // Create a new product
   @Post()
   @UseGuards(JwtAuthGuard)
-  @UseInterceptors(FilesInterceptor('images', 10)) // Allow up to 10 images
+  @UseInterceptors(
+    FilesInterceptor('images', 10, { limits: { fileSize: 10 * 1024 * 1024 } }), // up to 10 images, 10MB each
+  )
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({ summary: 'Create a new product' })
   @ApiConsumes('multipart/form-data')
@@ -86,11 +89,11 @@ export class ProductsController {
     if (req?.user?.id) {
       options.userId = req.user.id;
     }
-    console.log('User ID ==> ', req?.user?.id);
     return this.productsService.findAll(options);
   }
 
   // Advanced search for products
+  @Public()
   @Get('search')
   @ApiOperation({ summary: 'Advanced search for products' })
   @ApiResponse({
@@ -102,6 +105,7 @@ export class ProductsController {
   }
 
   // Get featured products
+  @Public()
   @Get('featured')
   @ApiOperation({ summary: 'Get featured products' })
   @ApiResponse({
@@ -162,6 +166,7 @@ export class ProductsController {
     };
   }
 
+  @Public()
   @Get('seller/:sellerId')
   @ApiOperation({ summary: 'Get products by seller ID' })
   @ApiResponse({
@@ -173,6 +178,40 @@ export class ProductsController {
     return this.productsService.getSellerProducts(sellerId);
   }
 
+  @Public()
+  @Get('nearby')
+  @ApiOperation({ summary: 'Get nearby products based on location' })
+  @ApiResponse({
+    status: 200,
+    description: 'Nearby products retrieved successfully',
+  })
+  async getNearbyProducts(
+    @Query('latitude') latitude: string,
+    @Query('longitude') longitude: string,
+    @Query('radius') radius: string = '10', // Default 10km radius
+    @Query('limit') limit: string = '20',
+  ) {
+    const lat = parseFloat(latitude);
+    const lng = parseFloat(longitude);
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < -90 ||
+      lat > 90 ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      throw new BadRequestException(
+        'latitude and longitude must be valid coordinates',
+      );
+    }
+
+    const radiusKm = Math.min(Math.max(parseFloat(radius) || 10, 1), 500);
+    const take = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 100);
+    return this.productsService.findNearby(lat, lng, radiusKm, take);
+  }
+
+  @Public()
   @Get(':id')
   @ApiOperation({ summary: 'Get a specific product by ID' })
   @ApiResponse({
@@ -186,7 +225,9 @@ export class ProductsController {
 
   @Patch(':id')
   @UseGuards(JwtAuthGuard)
-  @UseInterceptors(FilesInterceptor('images', 10)) // Allow up to 10 images
+  @UseInterceptors(
+    FilesInterceptor('images', 10, { limits: { fileSize: 10 * 1024 * 1024 } }), // up to 10 images, 10MB each
+  )
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({ summary: 'Update a product' })
   @ApiConsumes('multipart/form-data')
@@ -289,29 +330,6 @@ export class ProductsController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   async clearAllFavorites(@Req() req: AuthenticatedRequest) {
     return this.productsService.clearAllFavorites(req.user.id);
-  }
-
-  @Get('nearby')
-  @ApiOperation({ summary: 'Get nearby products based on location' })
-  @ApiResponse({
-    status: 200,
-    description: 'Nearby products retrieved successfully',
-  })
-  async getNearbyProducts(
-    @Query('latitude') latitude: string,
-    @Query('longitude') longitude: string,
-    @Query('radius') radius: string = '10', // Default 10km radius
-    @Query('limit') limit: string = '20',
-  ) {
-    // This would need a more sophisticated location-based search
-    // For now, return a filtered list
-    // TODO: Use latitude, longitude, and radius for actual geospatial filtering
-    console.log('Location params:', { latitude, longitude, radius }); // Placeholder usage
-    const queryDto: ProductQueryDto = {
-      page: 1,
-      limit: parseInt(limit, 10),
-    };
-    return this.productsService.findAll(queryDto);
   }
 
   @Delete(':id')

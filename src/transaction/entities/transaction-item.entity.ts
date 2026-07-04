@@ -10,14 +10,6 @@ import { ColumnNumericTransformer } from '../../common/transformers/numeric.tran
 import { Product } from '../../products/entities/product.entity';
 import { User } from '../../users/entities/user/user.entity';
 import { Transaction } from './transaction.entity';
-export enum TransactionStatus {
-  PENDING = 'pending',
-  PAID = 'paid',
-  SHIPPING = 'shipping',
-  COMPLETED = 'completed',
-  CANCELLED = 'cancelled',
-  REFUNDED = 'refunded',
-}
 
 export enum ItemStatus {
   PENDING = 'pending',

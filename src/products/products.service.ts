@@ -14,6 +14,7 @@ import { CreateProductDto } from './dto/create-product.dto';
 import { ProductQueryDto } from './dto/product-query.dto';
 import { ProductSearchDto } from './dto/product-search.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
+import { User } from '../users/entities/user/user.entity';
 import { Product, ProductStatus } from './entities/product.entity';
 import { UserFavorite } from './entities/user-favorite.entity';
 import {
@@ -34,6 +35,24 @@ export class ProductsService {
     private readonly imageService: ImagesService,
     private readonly categoryService: CategoryService,
   ) {}
+  // Product payloads are publicly readable, so the joined seller must not
+  // expose contact details (email, phone, address, Stripe id)
+  private toPublicSeller(seller?: User): User | undefined {
+    if (!seller) return seller;
+    return {
+      id: seller.id,
+      name: seller.name,
+      avatarUrl: seller.avatarUrl,
+    } as User;
+  }
+
+  private sanitizeSellers<T extends { seller?: User }>(products: T[]): T[] {
+    return products.map((product) => ({
+      ...product,
+      seller: this.toPublicSeller(product.seller),
+    }));
+  }
+
   // Create a new product
   async create(
     createProductDto: CreateProductDto,
@@ -107,7 +126,7 @@ export class ProductsService {
       status = ProductStatus.ACTIVE,
       sortBy = 'createdAt',
       sortOrder = 'DESC',
-      includeImages = false,
+      includeImages = true,
       favorited,
       userId,
     } = options || {};
@@ -201,20 +220,22 @@ export class ProductsService {
 
     query.skip(skip).take(limit);
 
-    const [products, total] = await query.getManyAndCount();
+    const [rawProducts, total] = await query.getManyAndCount();
+    const products = this.sanitizeSellers(rawProducts);
 
     // Optionally include images
-    let productsWithImages = products;
-    if (includeImages) {
-      productsWithImages = await Promise.all(
-        products.map(async (product) => {
-          const images = await this.imageService.findByEntity(
-            product.id,
-            'product',
-          );
-          return { ...product, images };
-        }),
+    let productsWithImages: ProductWithImages[] = products;
+    if (includeImages && products.length) {
+      const productIds = products.map((product) => product.id);
+      const imagesByProductId = await this.imageService.findByEntities(
+        productIds,
+        'product',
       );
+
+      productsWithImages = products.map((product) => ({
+        ...product,
+        images: imagesByProductId.get(product.id) || [],
+      }));
     }
     // Decorate with favorite status if userId is provided
     if (userId && !favorited) {
@@ -223,10 +244,7 @@ export class ProductsService {
         userId,
       );
     }
-    // this.logger.log(
-    //   `Fetched Products - count: ${Array.isArray(productsWithImages) ? productsWithImages.length : 0}`,
-    // );
-    // this.logger.debug(`Products data: ${JSON.stringify(productsWithImages)}`);
+
     return {
       products: productsWithImages,
       total,
@@ -259,7 +277,11 @@ export class ProductsService {
 
     // Get product images
     const images = await this.imageService.findByEntity(id, 'product');
-    const productWithImages: ProductWithImages = { ...product, images };
+    const productWithImages: ProductWithImages = {
+      ...product,
+      seller: this.toPublicSeller(product.seller) as Product['seller'],
+      images,
+    };
 
     // Increment view count if requested
     if (incrementView) {
@@ -273,8 +295,9 @@ export class ProductsService {
         product.categoryId,
       );
     } else {
-      // Cache the product if we're not incrementing view count
-      await this.cacheService.cacheProduct(product);
+      // Cache the product (with images, matching what we return) when not
+      // incrementing the view count
+      await this.cacheService.cacheProduct(productWithImages);
     }
 
     return productWithImages;
@@ -361,7 +384,7 @@ export class ProductsService {
     products: Product[];
     total: number;
     page: number;
-    limit: number;
+    totalPages: number;
   }> {
     const result = await this.findAll({
       ...queryDto,
@@ -373,7 +396,7 @@ export class ProductsService {
       products: result.products,
       total: result.total,
       page: result.page,
-      limit: queryDto.limit || 20,
+      totalPages: result.totalPages,
     };
   }
 
@@ -446,22 +469,38 @@ export class ProductsService {
 
     // Handle image replacement if new images are provided
     if (files && files.length > 0) {
-      try {
-        // Delete old images from Cloudinary and database
-        await this.imageService.removeByEntity(id, 'product');
+      const oldImages = await this.imageService.findByEntity(id, 'product');
 
-        // Upload new images
-        await this.imageService.addMultipleImages(files, {
+      // Upload the new images first so a failed upload never destroys the
+      // existing ones
+      let newImages: Image[];
+      try {
+        newImages = await this.imageService.addMultipleImages(files, {
           type: ImageType.PRODUCT,
           entityId: id,
           entityType: 'product',
         });
-        console.log(
-          `Replaced images for product ${id} with ${files.length} new images`,
-        );
       } catch (error) {
         console.error('Error replacing images:', error);
         throw new BadRequestException('Failed to update product images');
+      }
+
+      // New images are in place; removing the old ones is best-effort
+      for (const oldImage of oldImages) {
+        try {
+          await this.imageService.remove(oldImage.id);
+        } catch (error) {
+          console.error(`Failed to remove old image ${oldImage.id}:`, error);
+        }
+      }
+
+      // The old main image is gone, so promote the first new image
+      if (newImages.length > 0) {
+        try {
+          await this.imageService.update(newImages[0].id, { isMain: true });
+        } catch (error) {
+          console.error('Failed to set main image:', error);
+        }
       }
     }
 
@@ -526,12 +565,14 @@ export class ProductsService {
       return cachedProducts;
     }
 
-    const products = await this.productRepository.find({
-      where: { status: ProductStatus.ACTIVE },
-      order: { viewCount: 'DESC', createdAt: 'DESC' },
-      take: limit,
-      relations: ['seller', 'category'],
-    });
+    const products = this.sanitizeSellers(
+      await this.productRepository.find({
+        where: { status: ProductStatus.ACTIVE },
+        order: { viewCount: 'DESC', createdAt: 'DESC' },
+        take: limit,
+        relations: ['seller', 'category'],
+      }),
+    );
 
     // Cache the results
     await this.cacheService.cacheFeaturedProducts(products, limit);
@@ -555,16 +596,15 @@ export class ProductsService {
       order: { createdAt: 'DESC' },
     });
 
-    // Map products to include main images
-    const productsWithImages: ProductWithImages[] = await Promise.all(
-      products.map(async (product) => {
-        const images = await this.imageService.findByEntity(
-          product.id,
-          'product',
-        );
-        return { ...product, images };
-      }),
+    // Batch-fetch images to avoid one query per product
+    const imagesByProductId = await this.imageService.findByEntities(
+      products.map((product) => product.id),
+      'product',
     );
+    const productsWithImages: ProductWithImages[] = products.map((product) => ({
+      ...product,
+      images: imagesByProductId.get(product.id) || [],
+    }));
     // Cache the results
     await this.cacheService.cacheSellerProducts(sellerId, productsWithImages);
 
@@ -594,6 +634,45 @@ export class ProductsService {
       ...result,
       products: productsWithMainImages,
     };
+  }
+
+  // Find active products within radiusKm of a point, nearest first
+  async findNearby(
+    latitude: number,
+    longitude: number,
+    radiusKm: number = 10,
+    limit: number = 20,
+  ): Promise<ProductWithImages[]> {
+    // Haversine distance in km; least/greatest clamp acos input against
+    // floating-point drift outside [-1, 1]
+    const distanceExpr = `6371 * acos(least(1, greatest(-1,
+      cos(radians(:lat)) * cos(radians(product.latitude)) *
+      cos(radians(product.longitude) - radians(:lng)) +
+      sin(radians(:lat)) * sin(radians(product.latitude)))))`;
+
+    const products = await this.productRepository
+      .createQueryBuilder('product')
+      .leftJoinAndSelect('product.seller', 'seller')
+      .leftJoinAndSelect('product.category', 'category')
+      .addSelect(distanceExpr, 'distance')
+      .where('product.status = :status', { status: ProductStatus.ACTIVE })
+      .andWhere('product.latitude IS NOT NULL')
+      .andWhere('product.longitude IS NOT NULL')
+      .andWhere(`${distanceExpr} <= :radiusKm`)
+      .orderBy('distance', 'ASC')
+      .take(limit)
+      .setParameters({ lat: latitude, lng: longitude, radiusKm })
+      .getMany();
+
+    const sanitized = this.sanitizeSellers(products);
+    const imagesByProductId = await this.imageService.findByEntities(
+      sanitized.map((product) => product.id),
+      'product',
+    );
+    return sanitized.map((product) => ({
+      ...product,
+      images: imagesByProductId.get(product.id) || [],
+    }));
   }
 
   // Advanced search with multiple filters
@@ -695,7 +774,7 @@ export class ProductsService {
     const [products, total] = await queryBuilder.getManyAndCount();
 
     return {
-      products,
+      products: this.sanitizeSellers(products),
       total,
       page,
       totalPages: Math.ceil(total / limit),

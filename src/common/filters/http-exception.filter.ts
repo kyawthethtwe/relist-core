@@ -18,7 +18,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const request = ctx.getRequest<Request>();
 
     let status = HttpStatus.INTERNAL_SERVER_ERROR;
-    let message = 'Internal server error';
+    let message: string | string[] = 'Internal server error';
     let error = 'InternalServerError';
 
     if (exception instanceof HttpException) {
@@ -31,7 +31,10 @@ export class AllExceptionsFilter implements ExceptionFilter {
         typeof exceptionResponse === 'object' &&
         exceptionResponse !== null
       ) {
-        const responseObj = exceptionResponse as any;
+        const responseObj = exceptionResponse as {
+          message?: string | string[];
+          error?: string;
+        };
         message = responseObj.message || responseObj.error || exception.message;
         error = responseObj.error || exception.name;
       }
@@ -41,8 +44,9 @@ export class AllExceptionsFilter implements ExceptionFilter {
     }
 
     // Log the error
+    const logMessage = Array.isArray(message) ? message.join(', ') : message;
     this.logger.error(
-      `${request.method} ${request.url} - ${status} - ${message}`,
+      `${request.method} ${request.url} - ${status} - ${logMessage}`,
       exception instanceof Error ? exception.stack : undefined,
     );
 

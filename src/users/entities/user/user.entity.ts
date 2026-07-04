@@ -19,6 +19,14 @@ export enum UserRole {
   ADMIN = 'admin',
 }
 
+export interface UserAddress {
+  street?: string;
+  city?: string;
+  state?: string;
+  zipCode?: string;
+  country?: string;
+}
+
 @Entity()
 export class User {
   @PrimaryGeneratedColumn('uuid')
@@ -31,6 +39,14 @@ export class User {
   phone: string;
 
   @Column({ nullable: true })
+  avatarUrl: string;
+
+  @Column({ type: 'jsonb', nullable: true })
+  address: UserAddress;
+
+  // Excluded from queries by default so joined seller/buyer relations never
+  // serialize the hash; auth flows must select it explicitly.
+  @Column({ nullable: true, select: false })
   password: string;
 
   @Column()

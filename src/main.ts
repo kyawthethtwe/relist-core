@@ -40,13 +40,20 @@ async function bootstrap() {
     }),
   );
 
+  // Fail closed: never fall back to allowing every origin with credentials.
+  // Without APP_URL only local dev origins are accepted.
   const appUrl = process.env.APP_URL;
   const allowedOrigins = appUrl
     ? appUrl
         .split(',')
         .map((origin) => origin.trim())
         .filter(Boolean)
-    : true;
+    : ['http://localhost:3000', 'http://localhost:3001'];
+  if (!appUrl) {
+    console.warn(
+      'APP_URL is not set; CORS is restricted to localhost dev origins',
+    );
+  }
 
   app.enableCors({
     origin: allowedOrigins,

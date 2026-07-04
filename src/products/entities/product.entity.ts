@@ -140,6 +140,10 @@ export class Product {
   @Column({ nullable: true })
   availableUntil: Date;
 
+  // URL of an optional 3D model (.glb/.gltf) hosted on Cloudinary
+  @Column({ nullable: true })
+  modelUrl: string;
+
   @CreateDateColumn()
   createdAt: Date;
 

@@ -55,6 +55,14 @@ export class StripeService {
     return await this.stripe.customers.create(createCustomerDto);
   }
 
+  // Cancel a payment intent (e.g. when its transaction expires) so the
+  // buyer can no longer pay for an order that no longer exists
+  async cancelPaymentIntent(
+    paymentIntentId: string,
+  ): Promise<Stripe.PaymentIntent> {
+    return await this.stripe.paymentIntents.cancel(paymentIntentId);
+  }
+
   async createRefund(createRefundDto: CreateRefundDto): Promise<Stripe.Refund> {
     const { paymentId, amount, reason } = createRefundDto;
     return await this.stripe.refunds.create({
