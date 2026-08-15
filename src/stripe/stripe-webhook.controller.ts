@@ -2,18 +2,26 @@ import {
   BadRequestException,
   Controller,
   Headers,
+  Logger,
   Post,
   RawBodyRequest,
   Req,
 } from '@nestjs/common';
 import { Request } from 'express';
 import Stripe from 'stripe';
+import { SkipThrottle } from '@nestjs/throttler';
 import { Public } from 'src/auth/decorators/public.decorator';
 import { TransactionService } from '../transaction/transaction.service';
 import { StripeService } from './stripe.service';
 
+// Never rate limited: Stripe bursts redeliveries after an outage, and a
+// throttled webhook is a dropped payment event. The signature check is what
+// protects this endpoint from abuse.
+@SkipThrottle()
 @Controller('stripe/webhook')
 export class StripeWebhookController {
+  private readonly logger = new Logger(StripeWebhookController.name);
+
   constructor(
     private stripeService: StripeService,
     private transactionService: TransactionService,
@@ -25,6 +33,31 @@ export class StripeWebhookController {
     @Req() req: RawBodyRequest<Request>,
     @Headers('stripe-signature') signature: string,
   ) {
+    const event = this.verifyEvent(req, signature);
+
+    // Handler failures are deliberately NOT converted to 4xx. A 4xx tells
+    // Stripe the event is permanently unacceptable and it keeps redelivering
+    // anyway; anything that reaches here is either transient (worth a retry
+    // as 5xx) or already resolved inside the service. Only signature and
+    // payload problems above are genuinely the caller's fault.
+    switch (event.type) {
+      case 'payment_intent.succeeded':
+        await this.handlePaymentSucceeded(event.data.object);
+        break;
+      case 'payment_intent.payment_failed':
+        await this.handlePaymentFailed(event.data.object);
+        break;
+      default:
+        this.logger.log(`Unhandled event type: ${event.type}`);
+    }
+
+    return { received: true };
+  }
+
+  private verifyEvent(
+    req: RawBodyRequest<Request>,
+    signature: string,
+  ): Stripe.Event {
     try {
       const rawBody = req.rawBody;
       if (!rawBody) {
@@ -34,23 +67,10 @@ export class StripeWebhookController {
         throw new BadRequestException('Missing Stripe signature header');
       }
 
-      const event = this.stripeService.constructWebhookEvent({
+      return this.stripeService.constructWebhookEvent({
         payload: rawBody,
         signature,
       });
-
-      switch (event.type) {
-        case 'payment_intent.succeeded':
-          await this.handlePaymentSucceeded(event.data.object);
-          break;
-        case 'payment_intent.payment_failed':
-          await this.handlePaymentFailed(event.data.object);
-          break;
-        default:
-          console.log(`Unhandled event type: ${event.type}`);
-      }
-
-      return { received: true };
     } catch (error: unknown) {
       throw new BadRequestException(
         `Webhook error: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -60,17 +80,30 @@ export class StripeWebhookController {
 
   private async handlePaymentSucceeded(paymentIntent: Stripe.PaymentIntent) {
     const transactionId = paymentIntent.metadata.transactionId;
-    if (transactionId) {
-      await this.transactionService.confirmPaymentFromWebhook(
-        transactionId,
-        paymentIntent.id,
+    if (!transactionId) {
+      // Nothing to reconcile against — surface it rather than dropping a
+      // successful charge silently.
+      this.logger.error(
+        `payment_intent.succeeded ${paymentIntent.id} has no transactionId metadata`,
       );
+      return;
     }
+
+    await this.transactionService.confirmPaymentFromWebhook(
+      transactionId,
+      paymentIntent.id,
+    );
   }
 
   // eslint-disable-next-line @typescript-eslint/require-await
   private async handlePaymentFailed(paymentIntent: Stripe.PaymentIntent) {
-    // Handle failed payment logic
-    console.log('Payment failed:', paymentIntent.id);
+    // The transaction stays PENDING so the buyer can retry with another
+    // method; expirePendingTransactions releases the stock if they don't.
+    this.logger.warn(
+      `Payment failed for intent ${paymentIntent.id}` +
+        (paymentIntent.metadata.transactionId
+          ? ` (transaction ${paymentIntent.metadata.transactionId})`
+          : ''),
+    );
   }
 }

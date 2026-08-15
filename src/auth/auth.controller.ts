@@ -17,6 +17,7 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
+import { Throttle } from '@nestjs/throttler';
 import { Request, Response, CookieOptions } from 'express';
 import { User } from '../users/entities/user/user.entity';
 import { UsersService } from '../users/users.service';
@@ -43,6 +44,9 @@ export class AuthController {
     private usersService: UsersService,
   ) {}
 
+  // The per-email lockout in AuthService caps guesses against one account;
+  // this caps how fast one source can work through many accounts.
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Public()
   @UseGuards(LocalAuthGuard)
   @Post('login')
@@ -61,6 +65,8 @@ export class AuthController {
     return { user: result.user };
   }
 
+  // Each registration sends a welcome email, so this is a spam amplifier
+  @Throttle({ default: { limit: 5, ttl: 60 * 60_000 } })
   @Public()
   @Post('register')
   @ApiOperation({ summary: 'Register a new user' })
@@ -99,7 +105,10 @@ export class AuthController {
     }
 
     const result = await this.authService.refreshToken(refreshToken);
-    this.setAccessTokenCookie(res, result.access_token);
+    // Refresh tokens rotate, so both cookies must be replaced — writing only
+    // the access token would leave the browser holding a retired refresh
+    // token and log the user out at the next refresh.
+    this.setAuthCookies(res, result.access_token, result.refresh_token);
     return { message: 'Token refreshed' };
   }
 
@@ -131,6 +140,9 @@ export class AuthController {
     return this.usersService.getMe(req.user.id);
   }
 
+  // Emails any address supplied, so an open loop here spams third parties
+  // and burns SendGrid quota
+  @Throttle({ default: { limit: 3, ttl: 15 * 60_000 } })
   @Public()
   @Post('forgot-password')
   @HttpCode(HttpStatus.OK)
@@ -144,6 +156,8 @@ export class AuthController {
     };
   }
 
+  // The reset token is 32 random bytes, but no need to allow guessing at rate
+  @Throttle({ default: { limit: 10, ttl: 15 * 60_000 } })
   @Public()
   @Post('reset-password')
   @HttpCode(HttpStatus.OK)
