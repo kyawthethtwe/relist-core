@@ -1,5 +1,8 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { TransactionStatus } from '../entities/transaction.entity';
+import {
+  FulfillmentStatus,
+  PaymentStatus,
+} from '../entities/transaction.entity';
 
 export class TransactionItemResponseDto {
   @ApiProperty()
@@ -64,8 +67,25 @@ export class TransactionResponseDto {
   @ApiProperty()
   totalCommission: number;
 
-  @ApiProperty({ enum: TransactionStatus })
-  status: TransactionStatus;
+  @ApiProperty({ enum: PaymentStatus })
+  paymentStatus: PaymentStatus;
+
+  @ApiProperty({
+    enum: FulfillmentStatus,
+    description: 'Derived from item statuses at response time',
+  })
+  fulfillmentStatus: FulfillmentStatus;
+
+  @ApiProperty({
+    description: 'Per-item fulfillment progress counts',
+    example: { totalItems: 2, shipped: 1, delivered: 0, cancelled: 0 },
+  })
+  fulfillment: {
+    totalItems: number;
+    shipped: number;
+    delivered: number;
+    cancelled: number;
+  };
 
   @ApiProperty()
   paymentIntentId?: string;

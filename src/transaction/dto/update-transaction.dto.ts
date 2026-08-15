@@ -1,16 +1,18 @@
 import { IsEnum, IsOptional, IsString } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
-import { TransactionStatus } from '../entities/transaction.entity';
+import { PaymentStatus } from '../entities/transaction.entity';
 
 export class UpdateTransactionDto {
   @ApiProperty({
-    description: 'Transaction status',
-    enum: TransactionStatus,
+    description:
+      'Payment status. Only REFUNDED can be set directly (admin refund); ' +
+      'other values are managed by checkout/webhook/cancellation/expiry flows.',
+    enum: PaymentStatus,
     required: false,
   })
   @IsOptional()
-  @IsEnum(TransactionStatus)
-  status?: TransactionStatus;
+  @IsEnum(PaymentStatus)
+  paymentStatus?: PaymentStatus;
 
   @ApiProperty({
     description: 'Cancellation reason',

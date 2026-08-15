@@ -20,6 +20,7 @@ import { StripeModule } from './stripe/stripe.module';
 import { EmailModule } from './email/email.module';
 import { OptionalJwtAuthGuard } from './auth/guards/optional-jwt-auth.guard';
 import { ScheduleModule } from '@nestjs/schedule';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 @Module({
   imports: [
     TypeOrmModule.forFeature([User]),
@@ -28,6 +29,21 @@ import { ScheduleModule } from '@nestjs/schedule';
       load: [stripeConfig],
     }),
     ScheduleModule.forRoot(),
+    // Baseline per-IP rate limit for the whole API. Sensitive routes tighten
+    // this with @Throttle(); the Stripe webhook opts out with @SkipThrottle()
+    // because Stripe bursts retries and a dropped event loses a payment.
+    //
+    // Storage is in-memory, matching the existing CacheModule setup. On more
+    // than one instance each process counts separately, so the effective
+    // limit multiplies by the instance count — move to the Redis storage
+    // adapter when the API scales out.
+    ThrottlerModule.forRoot([
+      {
+        name: 'default',
+        ttl: 60_000,
+        limit: 120,
+      },
+    ]),
     TypeOrmModule.forRoot(dataSource.options),
     AuthModule,
     UsersModule,
@@ -42,6 +58,12 @@ import { ScheduleModule } from '@nestjs/schedule';
   controllers: [AppController],
   providers: [
     AppService,
+    // Registered first so floods are rejected before any JWT verification or
+    // database work happens.
+    {
+      provide: APP_GUARD,
+      useClass: ThrottlerGuard,
+    },
     {
       provide: APP_GUARD,
       useClass: JwtAuthGuard,

@@ -11,10 +11,13 @@ import {
   DataSource,
   In,
   LessThan,
+  MoreThan,
   MoreThanOrEqual,
   QueryRunner,
   Repository,
+  SelectQueryBuilder,
 } from 'typeorm';
+import { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity';
 import { Product } from '../products/entities/product.entity';
 import { User, UserRole } from '../users/entities/user/user.entity';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
@@ -26,15 +29,28 @@ import {
   ItemStatus,
   TransactionItem,
 } from './entities/transaction-item.entity';
-import { Transaction, TransactionStatus } from './entities/transaction.entity';
+import {
+  FulfillmentStatus,
+  PaymentStatus,
+  Transaction,
+} from './entities/transaction.entity';
 import { StripeService } from '../stripe/stripe.service';
 import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 @Injectable()
 export class TransactionService {
+  // Checkout reserves stock 30 minutes before any money moves, so an unpaid
+  // order is a lock on inventory nobody else can buy. The route's rate limit
+  // caps how fast orders can be opened; this caps how many one buyer can
+  // hold open at once, which is what makes the lock permanent.
+  private static readonly MAX_PENDING_TRANSACTIONS = 3;
+
   private readonly logger = new Logger(TransactionService.name);
   // Platform commission as a fraction (e.g. 0.05 = 5%)
   private readonly commissionRate: number;
+  // Days after shippedAt when an item is auto-marked delivered (fallback
+  // until carrier tracking integration confirms deliveries)
+  private readonly autoDeliverDays: number;
   constructor(
     @InjectRepository(Transaction)
     private transactionRepository: Repository<Transaction>,
@@ -55,6 +71,15 @@ export class TransactionService {
       Number.isFinite(configured) && configured >= 0 && configured < 1
         ? configured
         : 0.05;
+
+    const configuredDays = parseInt(
+      this.configService.get<string>('AUTO_DELIVER_DAYS') ?? '',
+      10,
+    );
+    this.autoDeliverDays =
+      Number.isFinite(configuredDays) && configuredDays > 0
+        ? configuredDays
+        : 10;
   }
 
   async createTransaction(
@@ -73,6 +98,23 @@ export class TransactionService {
       });
       if (!buyer) {
         throw new NotFoundException('Buyer not found');
+      }
+
+      // 1b. Cap how many unpaid orders one buyer can hold at once. Orders
+      // that are already past expiresAt are excluded: the sweep cron only
+      // runs every 10 minutes, and counting rows it has not reached yet
+      // would block a legitimate retry for that whole window.
+      const heldOrders = await queryRunner.manager.count(Transaction, {
+        where: {
+          buyerId,
+          paymentStatus: PaymentStatus.PENDING,
+          expiresAt: MoreThan(new Date()),
+        },
+      });
+      if (heldOrders >= TransactionService.MAX_PENDING_TRANSACTIONS) {
+        throw new BadRequestException(
+          `You already have ${heldOrders} unpaid orders. Pay for or cancel one before starting another.`,
+        );
       }
 
       // 2. Validate all products exist and are available
@@ -124,7 +166,7 @@ export class TransactionService {
         buyerId,
         buyer,
         shippingInstructions: createTransactionDto.shippingInfo,
-        status: TransactionStatus.PENDING,
+        paymentStatus: PaymentStatus.PENDING,
         expiresAt: expirationTime,
       });
 
@@ -215,10 +257,14 @@ export class TransactionService {
       .leftJoinAndSelect('items.seller', 'seller');
 
     // Apply filters
-    if (query.status) {
-      queryBuilder.andWhere('transaction.status = :status', {
-        status: query.status,
+    if (query.paymentStatus) {
+      queryBuilder.andWhere('transaction.paymentStatus = :paymentStatus', {
+        paymentStatus: query.paymentStatus,
       });
+    }
+
+    if (query.fulfillmentStatus) {
+      this.applyFulfillmentFilter(queryBuilder, query.fulfillmentStatus);
     }
 
     if (query.buyerId) {
@@ -263,6 +309,41 @@ export class TransactionService {
       page,
       limit,
     };
+  }
+
+  // Fulfillment is derived from items, so filtering on it uses correlated
+  // EXISTS subqueries against transaction_item ("active" = not cancelled or
+  // expired). Mirrors deriveFulfillmentStatus — keep the two in sync.
+  private applyFulfillmentFilter(
+    queryBuilder: SelectQueryBuilder<Transaction>,
+    fulfillmentStatus: FulfillmentStatus,
+  ): void {
+    const activeItems = `SELECT 1 FROM transaction_item fi WHERE fi."transactionId" = transaction.id AND fi.status NOT IN ('cancelled', 'expired')`;
+
+    switch (fulfillmentStatus) {
+      case FulfillmentStatus.CANCELLED:
+        queryBuilder.andWhere(`NOT EXISTS (${activeItems})`);
+        break;
+      case FulfillmentStatus.DELIVERED:
+        queryBuilder
+          .andWhere(`EXISTS (${activeItems})`)
+          .andWhere(`NOT EXISTS (${activeItems} AND fi.status != 'delivered')`);
+        break;
+      case FulfillmentStatus.IN_TRANSIT:
+        queryBuilder
+          .andWhere(
+            `EXISTS (${activeItems} AND fi.status IN ('shipped', 'delivered'))`,
+          )
+          .andWhere(`EXISTS (${activeItems} AND fi.status != 'delivered')`);
+        break;
+      case FulfillmentStatus.UNFULFILLED:
+        queryBuilder
+          .andWhere(`EXISTS (${activeItems})`)
+          .andWhere(
+            `NOT EXISTS (${activeItems} AND fi.status IN ('shipped', 'delivered'))`,
+          );
+        break;
+    }
   }
 
   // Raw entity load for internal flows that need full relations (e.g. the
@@ -345,8 +426,9 @@ export class TransactionService {
           ? transaction.buyer
           : (this.toPublicUser(transaction.buyer) as User),
       items,
-      // Per-item fulfillment progress so partial states are visible even
-      // though the parent status is a single value
+      // Fulfillment is derived from the items at response time: a headline
+      // status plus per-item counts so partial states stay visible
+      fulfillmentStatus: this.deriveFulfillmentStatus(items),
       fulfillment: {
         totalItems: items?.length ?? 0,
         shipped:
@@ -361,6 +443,31 @@ export class TransactionService {
           ).length ?? 0,
       },
     } as Transaction;
+  }
+
+  // Mirrors applyFulfillmentFilter — keep the two in sync
+  private deriveFulfillmentStatus(
+    items?: TransactionItem[],
+  ): FulfillmentStatus {
+    const activeItems = (items ?? []).filter(
+      (item) =>
+        ![ItemStatus.CANCELLED, ItemStatus.EXPIRED].includes(item.status),
+    );
+
+    if (!activeItems.length) {
+      return FulfillmentStatus.CANCELLED;
+    }
+    if (activeItems.every((item) => item.status === ItemStatus.DELIVERED)) {
+      return FulfillmentStatus.DELIVERED;
+    }
+    if (
+      activeItems.some((item) =>
+        [ItemStatus.SHIPPED, ItemStatus.DELIVERED].includes(item.status),
+      )
+    ) {
+      return FulfillmentStatus.IN_TRANSIT;
+    }
+    return FulfillmentStatus.UNFULFILLED;
   }
 
   async findByBuyer(
@@ -396,47 +503,36 @@ export class TransactionService {
   ): Promise<Transaction> {
     const transaction = await this.findOne(id, requesterId, requesterRole);
 
-    // Validate status transitions
-    if (updateTransactionDto.status) {
-      if (updateTransactionDto.status === TransactionStatus.PAID) {
+    if (updateTransactionDto.paymentStatus) {
+      // Payment status is money truth: every value except an admin refund is
+      // owned by a dedicated flow (checkout, webhook, cancellation, expiry)
+      if (updateTransactionDto.paymentStatus !== PaymentStatus.REFUNDED) {
         throw new BadRequestException(
-          'PAID status is managed by payment confirmation flow',
+          'Only REFUNDED can be set directly; other payment statuses are managed by their own flows',
         );
       }
-      if (updateTransactionDto.status === TransactionStatus.CANCELLED) {
-        throw new BadRequestException(
-          'CANCELLED status is managed by cancel transaction flow',
-        );
+      if (transaction.paymentStatus !== PaymentStatus.PAID) {
+        throw new BadRequestException('Only paid transactions can be refunded');
       }
-      if (updateTransactionDto.status === TransactionStatus.EXPIRED) {
-        throw new BadRequestException(
-          'EXPIRED status is managed by scheduled expiration flow',
-        );
-      }
-      this.validateStatusTransition(
-        transaction.status,
-        updateTransactionDto.status,
-      );
 
       // REFUNDED must move real money, not just flip a flag
-      if (updateTransactionDto.status === TransactionStatus.REFUNDED) {
-        return this.refundCompletedTransaction(
-          transaction,
-          updateTransactionDto.cancellationReason,
-          requesterId,
-          requesterRole,
-        );
-      }
+      return this.refundPaidTransaction(
+        transaction,
+        updateTransactionDto.cancellationReason,
+        requesterId,
+        requesterRole,
+      );
     }
 
     await this.transactionRepository.update(id, updateTransactionDto);
     return this.findOne(id, requesterId, requesterRole);
   }
 
-  // Admin-triggered refund of a completed order: flips the status under an
-  // atomic guard, then issues the Stripe refund inside the same DB
-  // transaction so a Stripe failure rolls the flip back
-  private async refundCompletedTransaction(
+  // Admin-triggered refund of a paid order (any fulfillment stage — that is
+  // an admin judgement call): flips paymentStatus under an atomic guard, then
+  // issues the Stripe refund inside the same DB transaction so a Stripe
+  // failure rolls the flip back
+  private async refundPaidTransaction(
     transaction: Transaction,
     reason?: string,
     viewerId?: string,
@@ -455,9 +551,9 @@ export class TransactionService {
     try {
       const updateResult = await queryRunner.manager.update(
         Transaction,
-        { id: transaction.id, status: transaction.status },
+        { id: transaction.id, paymentStatus: PaymentStatus.PAID },
         {
-          status: TransactionStatus.REFUNDED,
+          paymentStatus: PaymentStatus.REFUNDED,
           ...(reason ? { cancellationReason: reason } : {}),
         },
       );
@@ -465,6 +561,34 @@ export class TransactionService {
         throw new BadRequestException(
           'Transaction is no longer refundable in its current state',
         );
+      }
+
+      // The money is going back, so anything not yet handed to a carrier is
+      // cancelled and its stock returned. Shipped/delivered items keep their
+      // status: those goods physically left the seller, and restoring stock
+      // for them would resell inventory that no longer exists.
+      const releasableItems = (transaction.items ?? []).filter((item) =>
+        [ItemStatus.PENDING, ItemStatus.PAID].includes(item.status),
+      );
+
+      if (releasableItems.length) {
+        await queryRunner.manager.update(
+          TransactionItem,
+          {
+            transactionId: transaction.id,
+            status: In([ItemStatus.PENDING, ItemStatus.PAID]),
+          },
+          { status: ItemStatus.CANCELLED },
+        );
+
+        for (const item of releasableItems) {
+          await queryRunner.manager.increment(
+            Product,
+            { id: item.productId },
+            'quantity',
+            item.quantity,
+          );
+        }
       }
 
       await this.refundViaStripe(queryRunner, transaction);
@@ -493,21 +617,9 @@ export class TransactionService {
         reason: 'requested_by_customer',
       });
 
-      let existingPaymentMetadata: Record<string, unknown> = {};
-      if (transaction.paymentMetadata) {
-        try {
-          const parsed: unknown = JSON.parse(transaction.paymentMetadata);
-          if (parsed && typeof parsed === 'object') {
-            existingPaymentMetadata = parsed as Record<string, unknown>;
-          }
-        } catch {
-          existingPaymentMetadata = {};
-        }
-      }
-
       await queryRunner.manager.update(Transaction, transaction.id, {
         paymentMetadata: JSON.stringify({
-          ...existingPaymentMetadata,
+          ...this.parsePaymentMetadata(transaction.paymentMetadata),
           refund: {
             id: refund.id,
             amount: refund.amount,
@@ -550,8 +662,8 @@ export class TransactionService {
     }
 
     if (
-      ![TransactionStatus.PENDING, TransactionStatus.PAID].includes(
-        transaction.status,
+      ![PaymentStatus.PENDING, PaymentStatus.PAID].includes(
+        transaction.paymentStatus,
       )
     ) {
       throw new BadRequestException(
@@ -569,7 +681,7 @@ export class TransactionService {
       );
     }
 
-    const isPaidCancellation = transaction.status === TransactionStatus.PAID;
+    const isPaidCancellation = transaction.paymentStatus === PaymentStatus.PAID;
     if (isPaidCancellation && !transaction.paymentIntentId) {
       throw new BadRequestException(
         'Cannot cancel a paid transaction without payment intent ID',
@@ -586,11 +698,11 @@ export class TransactionService {
       // already changed the status and no money should move.
       const updateResult = await queryRunner.manager.update(
         Transaction,
-        { id, status: transaction.status },
+        { id, paymentStatus: transaction.paymentStatus },
         {
-          status: isPaidCancellation
-            ? TransactionStatus.REFUNDED
-            : TransactionStatus.CANCELLED,
+          paymentStatus: isPaidCancellation
+            ? PaymentStatus.REFUNDED
+            : PaymentStatus.CANCELLED,
           cancellationReason: reason,
         },
       );
@@ -653,30 +765,41 @@ export class TransactionService {
       throw new ForbiddenException('You can only update your own items');
     }
 
-    // Validate status transitions
+    // Fulfillment only runs while the money is still in place. An admin
+    // refund leaves items PAID, so without this guard a seller could keep
+    // shipping — and accrue payout — on an order that was already refunded.
+    if (
+      item.transaction &&
+      item.transaction.paymentStatus !== PaymentStatus.PAID
+    ) {
+      throw new BadRequestException(
+        `Cannot update items on a transaction that is ${item.transaction.paymentStatus}`,
+      );
+    }
+
+    // Sellers only hand items to the carrier. DELIVERED is confirmed by the
+    // carrier flow / auto-completion (a seller must not decide their own
+    // payout milestone); cancellations go through the transaction flows.
     if (updateItemDto.status) {
+      if (updateItemDto.status !== ItemStatus.SHIPPED) {
+        throw new BadRequestException(
+          'Sellers can only mark items as shipped; delivery is confirmed automatically',
+        );
+      }
       this.validateItemStatusTransition(item.status, updateItemDto.status);
     }
 
-    // Auto-set timestamps based on status
-    const updateData = { ...updateItemDto };
-    if (
-      updateItemDto.status === ItemStatus.SHIPPED &&
-      !updateItemDto.shippedAt
-    ) {
-      updateData.shippedAt = new Date().toISOString();
-    }
-    if (
-      updateItemDto.status === ItemStatus.DELIVERED &&
-      !updateItemDto.deliveredAt
-    ) {
-      updateData.deliveredAt = new Date().toISOString();
+    // shippedAt is always stamped here, never taken from the request: a
+    // client-supplied timestamp could be backdated past AUTO_DELIVER_DAYS to
+    // make autoDeliverShippedItems close the order immediately.
+    const updateData: QueryDeepPartialEntity<TransactionItem> = {
+      ...updateItemDto,
+    };
+    if (updateItemDto.status === ItemStatus.SHIPPED) {
+      updateData.shippedAt = new Date();
     }
 
     await this.transactionItemRepository.update(itemId, updateData);
-
-    // Keep the parent transaction status in sync with its items
-    await this.syncTransactionStatusFromItems(item.transactionId);
 
     return this.transactionItemRepository.findOne({
       where: { id: itemId },
@@ -702,8 +825,10 @@ export class TransactionService {
       .where('item.sellerId = :sellerId', { sellerId }); // Filter by sellerId
 
     // Apply filters
-    if (query.status) {
-      queryBuilder.andWhere('item.status = :status', { status: query.status });
+    if (query.itemStatus) {
+      queryBuilder.andWhere('item.status = :itemStatus', {
+        itemStatus: query.itemStatus,
+      });
     }
 
     if (query.fromDate) {
@@ -762,7 +887,7 @@ export class TransactionService {
     this.validateBuyerPaymentAccess(transaction, requesterId);
 
     // Check if transaction is pending
-    if (transaction.status !== TransactionStatus.PENDING) {
+    if (transaction.paymentStatus !== PaymentStatus.PENDING) {
       throw new BadRequestException('Transaction is not in pending state');
     }
 
@@ -827,16 +952,114 @@ export class TransactionService {
     return this.finalizePayment(transaction, paymentIntentId);
   }
 
-  // Confirm payment from trusted Stripe webhook
+  // Confirm payment from trusted Stripe webhook.
+  //
+  // Every permanent condition must resolve without throwing: a 4xx/5xx here
+  // makes Stripe retry the same event for days, and the underlying charge is
+  // real money that would sit unreconciled the whole time.
   async confirmPaymentFromWebhook(
     transactionId: string,
     paymentIntentId: string,
-    // paymentMetadata?: any,
-  ): Promise<Transaction> {
-    // Find the transaction
+  ): Promise<void> {
     const transaction = await this.findOne(transactionId);
 
-    return this.finalizePayment(transaction, paymentIntentId);
+    // Already applied — Stripe is redelivering an event we handled.
+    if (
+      transaction.paymentStatus === PaymentStatus.PAID &&
+      transaction.paymentIntentId === paymentIntentId
+    ) {
+      return;
+    }
+
+    // The charge succeeded but there is nothing valid to apply it to: the
+    // order expired or was cancelled before the event landed (the buyer pays
+    // seconds before expirePendingTransactions runs), or this intent was
+    // superseded by a newer one. Refund rather than keep money for an order
+    // that does not exist.
+    if (
+      transaction.paymentStatus !== PaymentStatus.PENDING ||
+      transaction.paymentIntentId !== paymentIntentId
+    ) {
+      await this.refundOrphanedPayment(transaction, paymentIntentId);
+      return;
+    }
+
+    await this.finalizePayment(transaction, paymentIntentId);
+  }
+
+  // Refund a payment that arrived for an order that can no longer accept it.
+  // Deliberately never throws: the caller is a webhook, and retrying would
+  // either repeat a refund that already succeeded or loop forever. A refund
+  // we could not issue is recorded on the transaction and logged at error
+  // level for manual reconciliation.
+  private async refundOrphanedPayment(
+    transaction: Transaction,
+    paymentIntentId: string,
+  ): Promise<void> {
+    this.logger.error(
+      `Payment ${paymentIntentId} succeeded for transaction ${transaction.id} ` +
+        `which is ${transaction.paymentStatus} (stored intent: ${
+          transaction.paymentIntentId ?? 'none'
+        }); refunding automatically`,
+    );
+
+    try {
+      const refund = await this.stripeService.createRefund({
+        paymentId: paymentIntentId,
+        reason: 'requested_by_customer',
+      });
+
+      await this.transactionRepository.update(transaction.id, {
+        paymentMetadata: JSON.stringify({
+          ...this.parsePaymentMetadata(transaction.paymentMetadata),
+          orphanedPaymentRefund: {
+            paymentIntentId,
+            refundId: refund.id,
+            amount: refund.amount,
+            status: refund.status,
+            refundedAt: new Date().toISOString(),
+          },
+        }),
+      });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      this.logger.error(
+        `Automatic refund of orphaned payment ${paymentIntentId} failed: ${message}. ` +
+          `This charge needs manual reconciliation.`,
+      );
+
+      await this.transactionRepository
+        .update(transaction.id, {
+          paymentMetadata: JSON.stringify({
+            ...this.parsePaymentMetadata(transaction.paymentMetadata),
+            orphanedPaymentRefund: {
+              paymentIntentId,
+              status: 'failed',
+              error: message,
+              needsManualReconciliation: true,
+              failedAt: new Date().toISOString(),
+            },
+          }),
+        })
+        .catch((dbError: unknown) => {
+          this.logger.error(
+            `Could not record failed orphan refund for ${transaction.id}:`,
+            dbError,
+          );
+        });
+    }
+  }
+
+  private parsePaymentMetadata(raw?: string): Record<string, unknown> {
+    if (!raw) return {};
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return parsed && typeof parsed === 'object'
+        ? (parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      return {};
+    }
   }
 
   private async finalizePayment(
@@ -848,16 +1071,12 @@ export class TransactionService {
     // Stripe does not endlessly retry the webhook.
     if (
       transaction.paymentIntentId === paymentIntentId &&
-      [
-        TransactionStatus.PAID,
-        TransactionStatus.SHIPPING,
-        TransactionStatus.COMPLETED,
-      ].includes(transaction.status)
+      transaction.paymentStatus === PaymentStatus.PAID
     ) {
       return transaction;
     }
 
-    if (transaction.status !== TransactionStatus.PENDING) {
+    if (transaction.paymentStatus !== PaymentStatus.PENDING) {
       throw new BadRequestException(
         'Transaction is not in pending state for payment confirmation',
       );
@@ -886,9 +1105,9 @@ export class TransactionService {
       // If this affects 0 rows, another flow (e.g. expiration) already changed it.
       const updateResult = await queryRunner.manager.update(
         Transaction,
-        { id: transaction.id, status: TransactionStatus.PENDING },
+        { id: transaction.id, paymentStatus: PaymentStatus.PENDING },
         {
-          status: TransactionStatus.PAID,
+          paymentStatus: PaymentStatus.PAID,
           paymentMetadata: JSON.stringify({
             id: paymentIntent.id,
             amount: paymentIntent.amount,
@@ -934,39 +1153,6 @@ export class TransactionService {
     }
   }
 
-  // HELPER METHODS
-  private validateStatusTransition(
-    currentStatus: TransactionStatus,
-    newStatus: TransactionStatus,
-  ): void {
-    const validTransitions: Record<TransactionStatus, TransactionStatus[]> = {
-      [TransactionStatus.PENDING]: [
-        TransactionStatus.PAID,
-        TransactionStatus.CANCELLED,
-        TransactionStatus.EXPIRED,
-      ],
-      [TransactionStatus.PAID]: [
-        TransactionStatus.SHIPPING,
-        TransactionStatus.CANCELLED,
-      ],
-      [TransactionStatus.SHIPPING]: [
-        TransactionStatus.COMPLETED,
-        TransactionStatus.CANCELLED,
-      ],
-      [TransactionStatus.COMPLETED]: [TransactionStatus.REFUNDED],
-      [TransactionStatus.CANCELLED]: [],
-      [TransactionStatus.REFUNDED]: [],
-      [TransactionStatus.EXPIRED]: [],
-    };
-
-    // Validate the status transition
-    if (!validTransitions[currentStatus]?.includes(newStatus)) {
-      throw new BadRequestException(
-        `Invalid status transition from ${currentStatus} to ${newStatus}`,
-      );
-    }
-  }
-
   // Validate item status transitions
   private validateItemStatusTransition(
     currentStatus: ItemStatus,
@@ -978,13 +1164,7 @@ export class TransactionService {
         ItemStatus.CANCELLED,
         ItemStatus.EXPIRED,
       ],
-      // PROCESSING is optional: sellers may ship a paid item directly
-      [ItemStatus.PAID]: [
-        ItemStatus.PROCESSING,
-        ItemStatus.SHIPPED,
-        ItemStatus.CANCELLED,
-      ],
-      [ItemStatus.PROCESSING]: [ItemStatus.SHIPPED, ItemStatus.CANCELLED],
+      [ItemStatus.PAID]: [ItemStatus.SHIPPED, ItemStatus.CANCELLED],
       [ItemStatus.SHIPPED]: [ItemStatus.DELIVERED],
       [ItemStatus.DELIVERED]: [],
       [ItemStatus.CANCELLED]: [],
@@ -996,52 +1176,6 @@ export class TransactionService {
         `Invalid item status transition from ${currentStatus} to ${newStatus}`,
       );
     }
-  }
-
-  // Derive the parent transaction status from its items' statuses:
-  // - every active item delivered            -> COMPLETED
-  // - any active item shipped or delivered   -> SHIPPING (partial fulfillment)
-  // - otherwise                              -> unchanged
-  // Cancelled/expired items are excluded, and the guarded update only moves
-  // PAID/SHIPPING transactions so payment and cancellation flows are never
-  // overwritten. Per-item detail is exposed via the fulfillment summary.
-  private async syncTransactionStatusFromItems(
-    transactionId: string,
-  ): Promise<void> {
-    const items = await this.transactionItemRepository.find({
-      where: { transactionId },
-    });
-
-    const activeItems = items.filter(
-      (item) =>
-        ![ItemStatus.CANCELLED, ItemStatus.EXPIRED].includes(item.status),
-    );
-    if (!activeItems.length) {
-      return; // fully cancelled/expired orders are handled by their own flows
-    }
-
-    let derivedStatus: TransactionStatus | null = null;
-    if (activeItems.every((item) => item.status === ItemStatus.DELIVERED)) {
-      derivedStatus = TransactionStatus.COMPLETED;
-    } else if (
-      activeItems.some((item) =>
-        [ItemStatus.SHIPPED, ItemStatus.DELIVERED].includes(item.status),
-      )
-    ) {
-      derivedStatus = TransactionStatus.SHIPPING;
-    }
-
-    if (!derivedStatus) {
-      return;
-    }
-
-    await this.transactionRepository.update(
-      {
-        id: transactionId,
-        status: In([TransactionStatus.PAID, TransactionStatus.SHIPPING]),
-      },
-      { status: derivedStatus },
-    );
   }
 
   // Get seller statistics
@@ -1060,17 +1194,26 @@ export class TransactionService {
       completedOrders: string | null;
     }
 
-    // Aliases must be quoted so Postgres keeps the camelCase keys; cancelled
-    // and expired items are excluded from sales/revenue totals
+    // Aliases must be quoted so Postgres keeps the camelCase keys.
+    //
+    // Every figure is gated on the parent transaction actually being paid,
+    // not just on the item status. Item status alone counts money that never
+    // arrived: `pending` items belong to orders that were never paid, and a
+    // refund leaves already-shipped items sitting at shipped/delivered. The
+    // payment status is the money truth, so it decides what is a real sale.
+    const countsAsSale = `transaction.paymentStatus = 'paid' AND item.status IN ('paid', 'shipped', 'delivered')`;
+
     const stats: SellerStatsRaw | undefined =
       await this.transactionItemRepository
         .createQueryBuilder('item')
+        .leftJoin('item.transaction', 'transaction')
         .select([
-          `COUNT(CASE WHEN item.status NOT IN ('cancelled', 'expired') THEN 1 END) as "totalSales"`,
-          `SUM(CASE WHEN item.status NOT IN ('cancelled', 'expired') THEN item.sellerPayout ELSE 0 END) as "totalRevenue"`,
-          `SUM(CASE WHEN item.status NOT IN ('cancelled', 'expired') THEN item.commissionAmount ELSE 0 END) as "totalCommission"`,
-          `COUNT(CASE WHEN item.status IN ('pending', 'paid', 'processing', 'shipped') THEN 1 END) as "pendingOrders"`,
-          `COUNT(CASE WHEN item.status = 'delivered' THEN 1 END) as "completedOrders"`,
+          `COUNT(CASE WHEN ${countsAsSale} THEN 1 END) as "totalSales"`,
+          `SUM(CASE WHEN ${countsAsSale} THEN item.sellerPayout ELSE 0 END) as "totalRevenue"`,
+          `SUM(CASE WHEN ${countsAsSale} THEN item.commissionAmount ELSE 0 END) as "totalCommission"`,
+          // Still needs the seller to act, or is on its way to the buyer
+          `COUNT(CASE WHEN transaction.paymentStatus = 'paid' AND item.status IN ('paid', 'shipped') THEN 1 END) as "pendingOrders"`,
+          `COUNT(CASE WHEN transaction.paymentStatus = 'paid' AND item.status = 'delivered' THEN 1 END) as "completedOrders"`,
         ])
         .where('item.sellerId = :sellerId', { sellerId })
         .getRawOne();
@@ -1110,14 +1253,19 @@ export class TransactionService {
     }
 
     // Aliases must be quoted so Postgres keeps the camelCase keys; only
-    // money that actually changed hands counts toward totalSpent
+    // money that actually changed hands counts toward totalSpent. Order
+    // completion is derived from the items (all active items delivered),
+    // hence the correlated EXISTS subqueries.
+    const notDelivered = `SELECT 1 FROM transaction_item bi WHERE bi."transactionId" = transaction.id AND bi.status NOT IN ('cancelled', 'expired', 'delivered')`;
+    const anyDelivered = `SELECT 1 FROM transaction_item bd WHERE bd."transactionId" = transaction.id AND bd.status = 'delivered'`;
+
     const stats: BuyerStatsRaw | undefined = await this.transactionRepository
       .createQueryBuilder('transaction')
       .select([
-        `COUNT(CASE WHEN transaction.status NOT IN ('cancelled', 'expired') THEN 1 END) as "totalPurchases"`,
-        `SUM(CASE WHEN transaction.status IN ('paid', 'shipping', 'completed') THEN transaction.totalAmount ELSE 0 END) as "totalSpent"`,
-        `COUNT(CASE WHEN transaction.status IN ('pending', 'paid', 'shipping') THEN 1 END) as "pendingOrders"`,
-        `COUNT(CASE WHEN transaction.status = 'completed' THEN 1 END) as "completedOrders"`,
+        `COUNT(CASE WHEN transaction.paymentStatus NOT IN ('cancelled', 'expired') THEN 1 END) as "totalPurchases"`,
+        `SUM(CASE WHEN transaction.paymentStatus = 'paid' THEN transaction.totalAmount ELSE 0 END) as "totalSpent"`,
+        `COUNT(CASE WHEN transaction.paymentStatus = 'pending' OR (transaction.paymentStatus = 'paid' AND EXISTS (${notDelivered})) THEN 1 END) as "pendingOrders"`,
+        `COUNT(CASE WHEN transaction.paymentStatus = 'paid' AND EXISTS (${anyDelivered}) AND NOT EXISTS (${notDelivered}) THEN 1 END) as "completedOrders"`,
       ])
       .where('transaction.buyerId = :buyerId', { buyerId })
       .getRawOne();
@@ -1155,7 +1303,7 @@ export class TransactionService {
       // Find expired pending transactions
       const expiredTransactions = await this.transactionRepository.find({
         where: {
-          status: TransactionStatus.PENDING,
+          paymentStatus: PaymentStatus.PENDING,
           expiresAt: LessThan(new Date()),
         },
         relations: ['items'],
@@ -1168,11 +1316,11 @@ export class TransactionService {
           Transaction,
           {
             id: transaction.id,
-            status: TransactionStatus.PENDING,
+            paymentStatus: PaymentStatus.PENDING,
             expiresAt: LessThan(new Date()),
           },
           {
-            status: TransactionStatus.EXPIRED,
+            paymentStatus: PaymentStatus.EXPIRED,
             cancellationReason: 'Transaction expired after 30 minutes',
           },
         );
@@ -1231,6 +1379,31 @@ export class TransactionService {
           }`,
         );
       }
+    }
+  }
+
+  // Fallback delivery confirmation: until carrier tracking integration
+  // reports deliveries, items shipped more than AUTO_DELIVER_DAYS ago are
+  // assumed delivered so orders cannot sit in transit forever.
+  @Cron(CronExpression.EVERY_HOUR)
+  async autoDeliverShippedItems() {
+    const cutoff = new Date(
+      Date.now() - this.autoDeliverDays * 24 * 60 * 60 * 1000,
+    );
+
+    try {
+      const result = await this.transactionItemRepository.update(
+        { status: ItemStatus.SHIPPED, shippedAt: LessThan(cutoff) },
+        { status: ItemStatus.DELIVERED, deliveredAt: new Date() },
+      );
+
+      if (result.affected) {
+        this.logger.log(
+          `Auto-delivered ${result.affected} item(s) shipped more than ${this.autoDeliverDays} days ago`,
+        );
+      }
+    } catch (error) {
+      this.logger.error('Error auto-delivering shipped items:', error);
     }
   }
 }

@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   // Logger,
@@ -16,6 +17,7 @@ import { ProductSearchDto } from './dto/product-search.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { User } from '../users/entities/user/user.entity';
 import { Product, ProductStatus } from './entities/product.entity';
+import { TransactionItem } from '../transaction/entities/transaction-item.entity';
 import { UserFavorite } from './entities/user-favorite.entity';
 import {
   ProductFilterOptions,
@@ -31,6 +33,8 @@ export class ProductsService {
     private readonly productRepository: Repository<Product>,
     @InjectRepository(UserFavorite)
     private readonly userFavoriteRepository: Repository<UserFavorite>,
+    @InjectRepository(TransactionItem)
+    private readonly transactionItemRepository: Repository<TransactionItem>,
     private readonly cacheService: ProductCacheService,
     private readonly imageService: ImagesService,
     private readonly categoryService: CategoryService,
@@ -527,6 +531,24 @@ export class ProductsService {
     // Check authorization
     if (!isAdmin && product.sellerId !== userId) {
       throw new ForbiddenException('You can only delete your own products');
+    }
+
+    // Order history has to keep pointing at what was actually bought, and the
+    // transaction_item FK is ON DELETE NO ACTION, so this delete cannot
+    // succeed once the product has been ordered.
+    //
+    // This check must come before the images are touched: the database used
+    // to reject the delete *after* removeByEntity had already destroyed them
+    // in Cloudinary, leaving the seller with a 500, an intact product and no
+    // images to restore.
+    const orderedCount = await this.transactionItemRepository.count({
+      where: { productId: id },
+    });
+    if (orderedCount > 0) {
+      throw new ConflictException(
+        'This product has already been ordered and cannot be deleted. ' +
+          'Set its status to hidden to remove it from the marketplace.',
+      );
     }
 
     // Delete all associated images from Cloudinary and database
