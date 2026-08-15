@@ -9,17 +9,39 @@ import {
   Min,
 } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
-import { TransactionStatus } from '../entities/transaction.entity';
+import {
+  FulfillmentStatus,
+  PaymentStatus,
+} from '../entities/transaction.entity';
+import { ItemStatus } from '../entities/transaction-item.entity';
 
 export class TransactionQueryDto {
   @ApiProperty({
-    description: 'Filter by transaction status',
-    enum: TransactionStatus,
+    description: 'Filter by payment status (money state)',
+    enum: PaymentStatus,
     required: false,
   })
   @IsOptional()
-  @IsEnum(TransactionStatus)
-  status?: TransactionStatus;
+  @IsEnum(PaymentStatus)
+  paymentStatus?: PaymentStatus;
+
+  @ApiProperty({
+    description: 'Filter by derived fulfillment status (shipping progress)',
+    enum: FulfillmentStatus,
+    required: false,
+  })
+  @IsOptional()
+  @IsEnum(FulfillmentStatus)
+  fulfillmentStatus?: FulfillmentStatus;
+
+  @ApiProperty({
+    description: 'Filter by item status (sale-items endpoint only)',
+    enum: ItemStatus,
+    required: false,
+  })
+  @IsOptional()
+  @IsEnum(ItemStatus)
+  itemStatus?: ItemStatus;
 
   @ApiProperty({
     description: 'Filter by buyer ID',

@@ -1,10 +1,12 @@
-import { IsEnum, IsOptional, IsString, IsDateString } from 'class-validator';
+import { IsEnum, IsOptional, IsString } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 import { ItemStatus } from '../entities/transaction-item.entity';
 
 export class UpdateTransactionItemDto {
   @ApiProperty({
-    description: 'Item status',
+    description:
+      'Item status. Sellers may only set SHIPPED; DELIVERED is set by the ' +
+      'carrier/auto-completion flow.',
     enum: ItemStatus,
     required: false,
   })
@@ -30,21 +32,8 @@ export class UpdateTransactionItemDto {
   @IsString()
   shippingMethod?: string;
 
-  @ApiProperty({
-    description: 'When item was shipped',
-    example: '2024-01-15T10:00:00Z',
-    required: false,
-  })
-  @IsOptional()
-  @IsDateString()
-  shippedAt?: string;
-
-  @ApiProperty({
-    description: 'When item was delivered',
-    example: '2024-01-16T14:30:00Z',
-    required: false,
-  })
-  @IsOptional()
-  @IsDateString()
-  deliveredAt?: string;
+  // shippedAt is deliberately absent: it is stamped by the server when the
+  // seller marks an item shipped. Accepting it from the client would let a
+  // seller backdate it past AUTO_DELIVER_DAYS and have the auto-delivery
+  // cron close the order without anything actually being shipped.
 }

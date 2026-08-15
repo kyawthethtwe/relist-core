@@ -11,14 +11,30 @@ import { ColumnNumericTransformer } from '../../common/transformers/numeric.tran
 import { User } from '../../users/entities/user/user.entity';
 import { TransactionItem } from './transaction-item.entity';
 
-export enum TransactionStatus {
+// Money truth only. Written exclusively by checkout, the Stripe webhook,
+// cancellation, expiry and refund flows — never by fulfillment code.
+export enum PaymentStatus {
   PENDING = 'pending',
   PAID = 'paid',
-  SHIPPING = 'shipping',
-  COMPLETED = 'completed',
-  CANCELLED = 'cancelled',
-  REFUNDED = 'refunded',
+  CANCELLED = 'cancelled', // cancelled before money moved
   EXPIRED = 'expired',
+  REFUNDED = 'refunded',
+}
+
+// Fulfillment headline, derived from item statuses at response time.
+// Never stored: the items are the single source of truth.
+export enum FulfillmentStatus {
+  UNFULFILLED = 'unfulfilled', // nothing shipped yet
+  IN_TRANSIT = 'in_transit', // at least one item shipped, not all delivered
+  DELIVERED = 'delivered', // every active item delivered
+  CANCELLED = 'cancelled', // every item cancelled/expired
+}
+
+export interface FulfillmentSummary {
+  totalItems: number;
+  shipped: number;
+  delivered: number;
+  cancelled: number;
 }
 @Entity()
 export class Transaction {
@@ -48,10 +64,15 @@ export class Transaction {
 
   @Column({
     type: 'enum',
-    enum: TransactionStatus,
-    default: TransactionStatus.PENDING,
+    enum: PaymentStatus,
+    default: PaymentStatus.PENDING,
   })
-  status: TransactionStatus;
+  paymentStatus: PaymentStatus;
+
+  // Response-only fields, derived from items by TransactionService — not
+  // persisted (no column decorators)
+  fulfillmentStatus?: FulfillmentStatus;
+  fulfillment?: FulfillmentSummary;
 
   @Column({ type: 'text', nullable: true })
   cancellationReason?: string;

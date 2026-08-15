@@ -11,10 +11,11 @@ import { Product } from '../../products/entities/product.entity';
 import { User } from '../../users/entities/user/user.entity';
 import { Transaction } from './transaction.entity';
 
+// The item is the fulfillment unit: paid ("to ship") → shipped → delivered.
+// Delivery is confirmed by the carrier flow / auto-completion, not by users.
 export enum ItemStatus {
   PENDING = 'pending',
   PAID = 'paid',
-  PROCESSING = 'processing', // Seller preparing item
   SHIPPED = 'shipped',
   DELIVERED = 'delivered',
   CANCELLED = 'cancelled',

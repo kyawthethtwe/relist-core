@@ -17,6 +17,7 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { Request } from 'express';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
@@ -40,6 +41,11 @@ export class TransactionController {
 
   // Create transaction (buyer only)
   // POST /transaction
+  //
+  // Checkout holds stock for 30 minutes before any money moves, so an
+  // unbounded loop here empties a seller's listings. This caps the rate;
+  // MAX_PENDING_TRANSACTIONS in the service caps how many can be held at once.
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('JWT-auth')

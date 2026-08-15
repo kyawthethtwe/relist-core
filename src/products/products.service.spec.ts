@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
@@ -17,6 +18,7 @@ import {
   ProductStatus,
 } from './entities/product.entity';
 import { UserFavorite } from './entities/user-favorite.entity';
+import { TransactionItem } from '../transaction/entities/transaction-item.entity';
 import { ProductsService } from './products.service';
 import { ProductCacheService } from './services/product-cache.service';
 
@@ -118,6 +120,7 @@ describe('ProductsService', () => {
   let service: ProductsService;
   let productRepository: MockedRepository<Product>;
   let userFavoriteRepository: MockedRepository<UserFavorite>;
+  let transactionItemRepository: MockedRepository<TransactionItem>;
   let cacheService: {
     invalidateProductCache: jest.Mock;
     getCachedProduct: jest.Mock;
@@ -157,6 +160,11 @@ describe('ProductsService', () => {
       find: jest.fn(),
     };
 
+    transactionItemRepository = {
+      // Product not ordered by default; the guard has its own test
+      count: jest.fn().mockResolvedValue(0),
+    };
+
     cacheService = {
       invalidateProductCache: jest.fn(),
       getCachedProduct: jest.fn(),
@@ -188,6 +196,10 @@ describe('ProductsService', () => {
         {
           provide: getRepositoryToken(UserFavorite),
           useValue: userFavoriteRepository,
+        },
+        {
+          provide: getRepositoryToken(TransactionItem),
+          useValue: transactionItemRepository,
         },
         {
           provide: ProductCacheService,
@@ -550,6 +562,23 @@ describe('ProductsService', () => {
         product.sellerId,
         product.categoryId,
       );
+    });
+
+    // The transaction_item FK is ON DELETE NO ACTION, so this delete can
+    // never succeed — it used to surface as a 500 from Postgres.
+    it('refuses to delete a product that has been ordered', async () => {
+      const product = makeProduct({ id: 'product-1', sellerId: 'seller-1' });
+      jest.spyOn(service, 'findOne').mockResolvedValue(product);
+      transactionItemRepository.count?.mockResolvedValue(1);
+
+      await expect(
+        service.remove(product.id, product.sellerId),
+      ).rejects.toThrow(ConflictException);
+
+      // Critically, the images survive: the old order destroyed them in
+      // Cloudinary and only then hit the database rejection
+      expect(imageService.removeByEntity).not.toHaveBeenCalled();
+      expect(productRepository.delete).not.toHaveBeenCalled();
     });
   });
 
