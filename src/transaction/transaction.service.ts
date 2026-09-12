@@ -18,7 +18,7 @@ import {
   SelectQueryBuilder,
 } from 'typeorm';
 import { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity';
-import { Product } from '../products/entities/product.entity';
+import { Product, ProductStatus } from '../products/entities/product.entity';
 import { User, UserRole } from '../users/entities/user/user.entity';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
 import { CreatePaymentIntentDto } from './dto/payment-intent.dto';
@@ -132,9 +132,15 @@ export class TransactionService {
         throw new BadRequestException('Some products not found');
       }
 
-      // 3. Check product availability and stock
+      // 3. Check product availability and stock. Only ACTIVE listings are for
+      // sale: the catalogue hides every other status, but a cart or a direct
+      // product link can still point at one the seller has since marked sold
+      // or hidden — and markAsSold leaves quantity and isAvailable untouched.
       const unavailableProducts = products.filter(
-        (product) => !product.isAvailable || product.quantity === 0,
+        (product) =>
+          product.status !== ProductStatus.ACTIVE ||
+          !product.isAvailable ||
+          product.quantity === 0,
       );
       this.logger.log(
         'Unavailable products: ' +

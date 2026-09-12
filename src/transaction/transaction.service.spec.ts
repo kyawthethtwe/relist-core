@@ -15,7 +15,7 @@ import {
   Repository,
   UpdateResult,
 } from 'typeorm';
-import { Product } from '../products/entities/product.entity';
+import { Product, ProductStatus } from '../products/entities/product.entity';
 import { StripeService } from '../stripe/stripe.service';
 import {
   AuthProvider,
@@ -387,6 +387,27 @@ describe('TransactionService', () => {
       await expect(service.createTransaction('buyer-1', dto)).rejects.toThrow(
         BadRequestException,
       );
+    });
+
+    // The catalogue only lists ACTIVE products, but a cart or a direct link
+    // can still reference one the seller has since marked sold or hidden.
+    it('refuses products that are no longer active listings', async () => {
+      userRepository.findOne?.mockResolvedValue(makeUser({ id: 'buyer-1' }));
+      productRepository.find?.mockResolvedValue([
+        makeProduct({
+          id: 'product-1',
+          title: 'Old camera',
+          status: ProductStatus.SOLD,
+        }),
+      ]);
+
+      await expect(service.createTransaction('buyer-1', dto)).rejects.toThrow(
+        new BadRequestException('Products not available: Old camera'),
+      );
+
+      // Rejected before any stock is touched
+      expect(queryRunner.manager.update).not.toHaveBeenCalled();
+      expect(queryRunner.rollbackTransaction).toHaveBeenCalled();
     });
 
     // Checkout reserves stock before payment, so unpaid orders lock other

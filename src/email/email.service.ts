@@ -1,36 +1,57 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  InternalServerErrorException,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import * as sgMail from '@sendgrid/mail';
+import { CreateEmailOptions, Resend } from 'resend';
 import { SendEmailDto } from './dto/send-email.dto';
 import { ContactEmailDto } from './dto/contact-email.dto';
+
+// Resend's shared sender needs no verified domain, but it only delivers to
+// the address that owns the Resend account
+const RESEND_TEST_SENDER = 'onboarding@resend.dev';
+
 @Injectable()
 export class EmailService {
+  private readonly logger = new Logger(EmailService.name);
+  // Stays null without RESEND_API_KEY: the Resend constructor throws when
+  // given no key, and missing email config shouldn't stop the API booting
+  private readonly resend: Resend | null;
+  private readonly from: string;
+
   constructor(private configService: ConfigService) {
-    const apiKey = this.configService.get<string>('SENDGRID_API_KEY');
-    sgMail.setApiKey(apiKey || '');
+    const apiKey = this.configService.get<string>('RESEND_API_KEY');
+    this.resend = apiKey ? new Resend(apiKey) : null;
+    if (!this.resend) {
+      this.logger.warn('RESEND_API_KEY is not set; emails will not be sent');
+    }
+    this.from =
+      this.configService.get<string>('RESEND_SENDER_EMAIL') ||
+      RESEND_TEST_SENDER;
   }
 
   async sendEmail(sendEmailDto: SendEmailDto): Promise<void> {
-    const from = this.configService.get<string>('SENDGRID_SENDER_EMAIL');
-    const msg = {
+    await this.deliver({
       to: sendEmailDto.to,
-      from: from || '<default_sender@example.com>',
+      from: this.from,
       subject: sendEmailDto.subject,
       ...(sendEmailDto.html
         ? { html: sendEmailDto.html }
         : { text: sendEmailDto.text || 'No content provided' }),
-    };
-    try {
-      await sgMail.send(msg);
-    } catch (error) {
-      console.error('Error sending email:', error);
-      throw error;
-    }
+    });
   }
 
   async sendContactEmail(contactEmailDto: ContactEmailDto): Promise<void> {
-    const from = this.configService.get<string>('SENDGRID_SENDER_EMAIL');
     const adminEmail = this.configService.get<string>('ADMIN_CONTACT_EMAIL');
+    if (!adminEmail) {
+      this.logger.error(
+        'ADMIN_CONTACT_EMAIL is not set; contact email not sent',
+      );
+      throw new ServiceUnavailableException('Email service is not configured');
+    }
     // User-supplied values must be escaped: these emails are sent from our
     // domain, so injected HTML would make convincing phishing content
     const safeName = this.escapeHtml(contactEmailDto.name);
@@ -41,9 +62,9 @@ export class EmailService {
       '<br>',
     );
 
-    const contactMsg = {
+    const contactMsg: CreateEmailOptions = {
       to: adminEmail,
-      from: from || '<default_sender@example.com>',
+      from: this.from,
       replyTo: contactEmailDto.email,
       subject: `Contact: ${contactEmailDto.subject}`,
       html: `
@@ -58,9 +79,9 @@ export class EmailService {
     `,
     };
 
-    const userMsg = {
+    const userMsg: CreateEmailOptions = {
       to: contactEmailDto.email,
-      from: from || '<default_sender@example.com>',
+      from: this.from,
       subject: 'We Received Your Message',
       html: `
       <h2>Thank you for contacting us!</h2>
@@ -73,12 +94,27 @@ export class EmailService {
     `,
     };
 
-    try {
-      await sgMail.send(contactMsg);
-      await sgMail.send(userMsg);
-    } catch (error) {
-      console.error('Error sending email:', error);
-      throw error;
+    await this.deliver(contactMsg);
+    await this.deliver(userMsg);
+  }
+
+  // Resend reports failures in the returned `error` rather than throwing, so
+  // this turns them back into exceptions; otherwise a rejected email would
+  // look sent to every caller
+  private async deliver(message: CreateEmailOptions): Promise<void> {
+    if (!this.resend) {
+      throw new ServiceUnavailableException('Email service is not configured');
+    }
+
+    const { error } = await this.resend.emails.send(message);
+    if (error) {
+      // Log the reason but keep it out of the exception: the global filter
+      // returns exception messages to the client, and some Resend errors
+      // include the Resend account owner's address
+      this.logger.error(
+        `Resend rejected email (${error.name}): ${error.message}`,
+      );
+      throw new InternalServerErrorException('Failed to send email');
     }
   }
 

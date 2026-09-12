@@ -141,7 +141,7 @@ export class AuthController {
   }
 
   // Emails any address supplied, so an open loop here spams third parties
-  // and burns SendGrid quota
+  // and burns Resend quota
   @Throttle({ default: { limit: 3, ttl: 15 * 60_000 } })
   @Public()
   @Post('forgot-password')
