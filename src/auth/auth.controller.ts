@@ -112,19 +112,27 @@ export class AuthController {
     return { message: 'Token refreshed' };
   }
 
-  @UseGuards(JwtAuthGuard)
+  // Public on purpose. Behind the JWT guard, logging out after the 15-minute
+  // access token expired got a 401 before this ran: the cookies stayed set
+  // and the 7-day refresh token stayed live, so the next person on that
+  // browser was signed straight back in. The refresh token names the session
+  // to end, and the cookies are cleared either way.
+  @Public()
   @Post('logout')
   @HttpCode(HttpStatus.OK)
-  @ApiBearerAuth('JWT-auth')
   @ApiOperation({ summary: 'User logout' })
   @ApiResponse({ status: 200, description: 'Logout successful' })
-  @ApiResponse({ status: 401, description: 'Unauthorized' })
   async logout(
-    @Req() req: RequestWithUser,
+    @Req() req: Request,
+    @Body() refreshTokenDto: RefreshTokenDto,
     @Res({ passthrough: true }) res: Response,
   ) {
+    const refreshToken =
+      refreshTokenDto.refresh_token ||
+      this.getCookieFromHeader(req, 'refresh_token');
+
     this.clearAuthCookies(res);
-    return this.authService.logout(req.user.id);
+    return this.authService.logout(refreshToken);
   }
 
   @UseGuards(JwtAuthGuard)
@@ -183,9 +191,14 @@ export class AuthController {
   }
 
   private setAccessTokenCookie(res: Response, token: string): void {
+    // The cookie deliberately outlives the 15-minute JWT inside it. The API
+    // rejects an expired token either way, but the frontend's /admin gate
+    // (revibe-app/src/proxy.ts) reads the role claim from this cookie, and a
+    // cookie that vanished with its token would bounce an admin who had
+    // merely been idle.
     const maxAge = this.getDurationMs(
-      this.configService.get<string>('JWT_EXPIRES_IN'),
-      15 * 60 * 1000,
+      this.configService.get<string>('REFRESH_TOKEN_EXPIRES_IN'),
+      7 * 24 * 60 * 60 * 1000,
     );
     res.cookie('access_token', token, this.getCookieOptions(maxAge));
   }

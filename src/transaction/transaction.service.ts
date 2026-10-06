@@ -9,6 +9,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import {
   DataSource,
+  EntityManager,
   In,
   LessThan,
   MoreThan,
@@ -19,6 +20,7 @@ import {
 } from 'typeorm';
 import { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity';
 import { Product, ProductStatus } from '../products/entities/product.entity';
+import { ProductCacheService } from '../products/services/product-cache.service';
 import { User, UserRole } from '../users/entities/user/user.entity';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
 import { CreatePaymentIntentDto } from './dto/payment-intent.dto';
@@ -63,6 +65,7 @@ export class TransactionService {
     private dataSource: DataSource,
     private stripeService: StripeService,
     private configService: ConfigService,
+    private productCacheService: ProductCacheService,
   ) {
     const configured = parseFloat(
       this.configService.get<string>('DEFAULT_COMMISSION_RATE') ?? '',
@@ -227,6 +230,9 @@ export class TransactionService {
         }
       }
 
+      // 7b. Listings whose last units this order took are now RESERVED
+      await this.syncSaleStatus(queryRunner.manager, productIds);
+
       // 8. Update transaction totals
       await queryRunner.manager.update(Transaction, savedTransaction.id, {
         totalAmount,
@@ -234,6 +240,7 @@ export class TransactionService {
       });
 
       await queryRunner.commitTransaction();
+      await this.invalidateProductCaches(transactionItems);
 
       // 9. Return transaction with items (buyer view)
       return this.findOne(savedTransaction.id, buyerId);
@@ -587,6 +594,8 @@ export class TransactionService {
           { status: ItemStatus.CANCELLED },
         );
 
+        const productIds = releasableItems.map((item) => item.productId);
+        await this.reopenSoldOut(queryRunner.manager, productIds);
         for (const item of releasableItems) {
           await queryRunner.manager.increment(
             Product,
@@ -595,11 +604,13 @@ export class TransactionService {
             item.quantity,
           );
         }
+        await this.syncSaleStatus(queryRunner.manager, productIds);
       }
 
       await this.refundViaStripe(queryRunner, transaction);
 
       await queryRunner.commitTransaction();
+      await this.invalidateProductCaches(releasableItems);
       return this.findOne(transaction.id, viewerId, viewerRole);
     } catch (error) {
       await queryRunner.rollbackTransaction();
@@ -726,7 +737,12 @@ export class TransactionService {
         { status: ItemStatus.CANCELLED },
       );
 
-      // 3. Restore product stock
+      // 3. Restore product stock. Only a paid order can have sold its
+      // listings out; a pending one merely held them.
+      const productIds = transaction.items.map((item) => item.productId);
+      if (isPaidCancellation) {
+        await this.reopenSoldOut(queryRunner.manager, productIds);
+      }
       for (const item of transaction.items) {
         await queryRunner.manager.increment(
           Product,
@@ -735,6 +751,7 @@ export class TransactionService {
           item.quantity,
         );
       }
+      await this.syncSaleStatus(queryRunner.manager, productIds);
 
       // 4. Refund inside the DB transaction: if Stripe fails, everything
       // above rolls back and the order stays PAID.
@@ -743,6 +760,7 @@ export class TransactionService {
       }
 
       await queryRunner.commitTransaction();
+      await this.invalidateProductCaches(transaction.items);
       return this.findOne(id, userId);
     } catch (error) {
       await queryRunner.rollbackTransaction();
@@ -899,34 +917,40 @@ export class TransactionService {
 
     try {
       const amountInCents = Math.round(transaction.totalAmount * 100);
+      const createIntent = (customerId: string) =>
+        this.stripeService.createPaymentIntent({
+          amount: amountInCents,
+          customerId,
+          metadata: {
+            transactionId: transaction.id,
+            buyerId: transaction.buyer.id,
+          },
+          description: `Order #${transaction.id.slice(-8)} - ${transaction.items.length} items`,
+        });
 
       //create or get stripe customer
-      let stripeCustomerId = transaction.buyer.stripeCustomerId;
-      if (!stripeCustomerId) {
-        const stripeCustomer = await this.stripeService.createCustomer({
-          email: transaction.buyer.email,
-          name: transaction.buyer.name,
-          phone: transaction.buyer.phone,
-          metadata: { userId: transaction.buyer.id },
-        });
-        stripeCustomerId = stripeCustomer.id;
-
-        //save stripe customer id
-        await this.userRepository.update(transaction.buyer.id, {
-          stripeCustomerId,
-        });
-      }
+      const stripeCustomerId =
+        transaction.buyer.stripeCustomerId ||
+        (await this.saveNewStripeCustomer(transaction.buyer));
 
       //create payment intent
-      const paymentIntent = await this.stripeService.createPaymentIntent({
-        amount: amountInCents,
-        customerId: stripeCustomerId,
-        metadata: {
-          transactionId: transaction.id,
-          buyerId: transaction.buyer.id,
+      const paymentIntent = await createIntent(stripeCustomerId).catch(
+        async (error: unknown) => {
+          // A customer id only exists in the Stripe account that issued it.
+          // Once the saved one is gone (the secret key moved to another
+          // account, or the customer was deleted), every checkout for this
+          // buyer would fail — so replace it and try once more.
+          if (!StripeService.isMissingCustomerError(error)) {
+            throw error;
+          }
+          this.logger.warn(
+            `Stripe customer ${stripeCustomerId} of user ${transaction.buyer.id} no longer exists; replacing it`,
+          );
+          return createIntent(
+            await this.saveNewStripeCustomer(transaction.buyer),
+          );
         },
-        description: `Order #${transaction.id.slice(-8)} - ${transaction.items.length} items`,
-      });
+      );
 
       //update transaction with payment intent id
       await this.transactionRepository.update(transaction.id, {
@@ -942,6 +966,20 @@ export class TransactionService {
         `Payment intent creation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
       );
     }
+  }
+
+  // Create a Stripe customer for the buyer and save its id on their user row
+  private async saveNewStripeCustomer(buyer: User): Promise<string> {
+    const stripeCustomer = await this.stripeService.createCustomer({
+      email: buyer.email,
+      name: buyer.name,
+      phone: buyer.phone,
+      metadata: { userId: buyer.id },
+    });
+    await this.userRepository.update(buyer.id, {
+      stripeCustomerId: stripeCustomer.id,
+    });
+    return stripeCustomer.id;
   }
 
   // Confirm a payment
@@ -1137,6 +1175,7 @@ export class TransactionService {
       );
 
       await queryRunner.commitTransaction();
+      await this.settleSaleStatus(transaction.items);
       // Buyer view: the direct confirm path returns this to the buyer, the
       // webhook path discards it
       return this.findOne(transaction.id, transaction.buyerId);
@@ -1294,6 +1333,146 @@ export class TransactionService {
     };
   }
 
+  // A listing's status follows its stock through checkout: ACTIVE while units
+  // are left, RESERVED while every remaining unit is held by an unpaid order,
+  // SOLD once nothing is left and nothing is held. Only ACTIVE and RESERVED
+  // listings move — HIDDEN, PENDING_REVIEW, EXPIRED and a SOLD the seller set
+  // are someone's decision. Returns the ids whose status changed.
+  private async syncSaleStatus(
+    manager: EntityManager,
+    productIds: string[],
+  ): Promise<string[]> {
+    const ids = [...new Set(productIds)];
+    if (!ids.length) return [];
+
+    const pendingHold = `SELECT 1 FROM transaction_item hold WHERE hold."productId" = product.id AND hold.status = '${ItemStatus.PENDING}'`;
+    const move = async (
+      fromStatuses: ProductStatus[],
+      to: ProductStatus,
+      condition: string,
+    ): Promise<string[]> => {
+      const result = await manager
+        .createQueryBuilder()
+        .update(Product)
+        .set({ status: to })
+        .where('id IN (:...ids)', { ids })
+        .andWhere('status IN (:...fromStatuses)', { fromStatuses })
+        .andWhere(condition)
+        .returning('id')
+        .execute();
+      return (result.raw as { id: string }[]).map((row) => row.id);
+    };
+
+    return [
+      ...(await move(
+        [ProductStatus.RESERVED],
+        ProductStatus.ACTIVE,
+        'quantity > 0',
+      )),
+      ...(await move(
+        [ProductStatus.ACTIVE],
+        ProductStatus.RESERVED,
+        `quantity = 0 AND EXISTS (${pendingHold})`,
+      )),
+      ...(await move(
+        [ProductStatus.ACTIVE, ProductStatus.RESERVED],
+        ProductStatus.SOLD,
+        `quantity = 0 AND NOT EXISTS (${pendingHold})`,
+      )),
+    ];
+  }
+
+  // A paid order's stock is coming back (buyer cancellation or admin refund
+  // before shipping), so a listing it sold out goes back on sale. Only SOLD
+  // with no stock left qualifies: one the seller marked sold while units
+  // remained stays sold. Must run before the stock is restored.
+  private async reopenSoldOut(
+    manager: EntityManager,
+    productIds: string[],
+  ): Promise<void> {
+    if (!productIds.length) return;
+    await manager.update(
+      Product,
+      { id: In(productIds), status: ProductStatus.SOLD, quantity: 0 },
+      { status: ProductStatus.ACTIVE },
+    );
+  }
+
+  // Runs after the payment commits, never inside it: when two orders hold a
+  // listing's last units and pay at the same moment, each transaction still
+  // sees the other's items as pending, so neither would mark it SOLD. The
+  // one that commits second sees both. Never throws — the money has already
+  // moved, and reconcileSaleStatuses repairs a miss.
+  private async settleSaleStatus(items: TransactionItem[]): Promise<void> {
+    try {
+      await this.syncSaleStatus(
+        this.dataSource.manager,
+        items.map((item) => item.productId),
+      );
+      await this.invalidateProductCaches(items);
+    } catch (error) {
+      this.logger.error(
+        'Could not update listing status after payment:',
+        error,
+      );
+    }
+  }
+
+  // Checkout flows change stock and status behind the product cache; drop
+  // the cached copies so the seller's listings and the featured list show it
+  // now. Called after commit, so it never throws.
+  private async invalidateProductCaches(
+    items: { productId: string; sellerId: string }[],
+  ): Promise<void> {
+    const seen = new Set<string>();
+    try {
+      for (const { productId, sellerId } of items) {
+        if (seen.has(productId)) continue;
+        seen.add(productId);
+        await this.productCacheService.invalidateProductCache(
+          productId,
+          sellerId,
+        );
+      }
+    } catch (error) {
+      this.logger.warn('Could not invalidate product cache:', error);
+    }
+  }
+
+  // Safety net for syncSaleStatus: repairs listings the post-payment step
+  // missed, and ones bought before listing status followed stock
+  @Cron(CronExpression.EVERY_10_MINUTES)
+  async reconcileSaleStatuses(): Promise<void> {
+    try {
+      const listings = await this.productRepository.find({
+        select: { id: true, sellerId: true },
+        where: [
+          { status: ProductStatus.RESERVED },
+          { status: ProductStatus.ACTIVE, quantity: 0 },
+        ],
+      });
+      const changed = new Set(
+        await this.syncSaleStatus(
+          this.dataSource.manager,
+          listings.map((listing) => listing.id),
+        ),
+      );
+      if (!changed.size) return;
+
+      await this.invalidateProductCaches(
+        listings
+          .filter((listing) => changed.has(listing.id))
+          .map((listing) => ({
+            productId: listing.id,
+            sellerId: listing.sellerId,
+          })),
+      );
+      this.logger.log(`Updated the sale status of ${changed.size} listings`);
+    } catch (error) {
+      this.logger.error('Error reconciling listing sale status:', error);
+    }
+  }
+
   // Scheduled task to expire pending transactions
   @Cron(CronExpression.EVERY_10_MINUTES)
   async expirePendingTransactions() {
@@ -1304,6 +1483,7 @@ export class TransactionService {
     // Collected here and cancelled after commit so a slow Stripe call never
     // holds the DB transaction open
     const paymentIntentsToCancel: string[] = [];
+    const releasedItems: TransactionItem[] = [];
 
     try {
       // Find expired pending transactions
@@ -1348,6 +1528,7 @@ export class TransactionService {
             item.quantity,
           );
         }
+        releasedItems.push(...transaction.items);
 
         // Update items status to expired
         await queryRunner.manager.update(
@@ -1356,8 +1537,14 @@ export class TransactionService {
           { status: ItemStatus.EXPIRED },
         );
       }
+      // RESERVED listings whose hold just lapsed are back on sale
+      await this.syncSaleStatus(
+        queryRunner.manager,
+        releasedItems.map((item) => item.productId),
+      );
       // Commit the transaction after all updates
       await queryRunner.commitTransaction();
+      await this.invalidateProductCaches(releasedItems);
 
       if (expiredTransactions.length > 0) {
         this.logger.log(

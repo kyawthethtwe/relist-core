@@ -11,11 +11,14 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import { Cache } from 'cache-manager';
-import { randomBytes } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
 import { EmailService } from 'src/email/email.service';
 import { User } from 'src/users/entities/user/user.entity';
 import { UsersService } from 'src/users/users.service';
-import { RefreshTokenPayload } from './interfaces/jwt-payload.interface';
+import {
+  AccessTokenPayload,
+  RefreshTokenPayload,
+} from './interfaces/jwt-payload.interface';
 @Injectable()
 export class AuthService {
   private readonly MAX_LOGIN_ATTEMPTS = 5;
@@ -33,7 +36,18 @@ export class AuthService {
     private configService: ConfigService,
     private emailService: EmailService,
     @Inject(CACHE_MANAGER) private cacheManager: Cache,
-  ) {}
+  ) {
+    // @nestjs/jwt quietly signs with JWT_SECRET when the refresh secret is
+    // unset, and one key for both token kinds leaves only the tokenType claim
+    // keeping a refresh token from passing as an access token
+    const refreshSecret = this.configService.get<string>('JWT_REFRESH_SECRET');
+    if (!refreshSecret) {
+      throw new Error('JWT_REFRESH_SECRET is not defined in the configuration');
+    }
+    if (refreshSecret === this.configService.get<string>('JWT_SECRET')) {
+      throw new Error('JWT_REFRESH_SECRET must be different from JWT_SECRET');
+    }
+  }
 
   async validateUser(
     email: string,
@@ -59,16 +73,18 @@ export class AuthService {
   }
 
   async login(user: User) {
+    // Every login starts its own session with its own refresh-token chain.
+    // With a single chain per user, a second device's login retired the first
+    // device's token, and that device's next refresh then looked like a replay
+    // and revoked both.
+    const sessionId = randomUUID();
     const [accessToken, refreshToken] = await Promise.all([
       this.generateAccessToken(user),
-      this.generateRefreshToken(user),
+      this.generateRefreshToken(user, sessionId, Date.now()),
     ]);
 
-    // A fresh login supersedes any previous session, including a token still
-    // inside the rotation grace window
-    await this.cacheManager.del(this.previousRefreshTokenKey(user.id));
     await this.cacheManager.set(
-      this.refreshTokenKey(user.id),
+      this.refreshTokenKey(user.id, sessionId),
       refreshToken,
       this.getRefreshTokenTtlMs(),
     );
@@ -89,31 +105,29 @@ export class AuthService {
   }
 
   // Refresh tokens are single-use: each call retires the presented token and
-  // issues a new one. A token that verifies but is no longer live has either
-  // leaked or been replayed, which revokes the whole chain.
+  // issues the next one in the same session. A token that verifies but is no
+  // longer live has either leaked or been replayed, which ends its session.
   async refreshToken(refreshToken: string) {
-    let payload: RefreshTokenPayload;
-    try {
-      payload = await this.jwtService.verifyAsync<RefreshTokenPayload>(
-        refreshToken,
-        {
-          secret: this.configService.get('JWT_REFRESH_SECRET'),
-        },
-      );
-    } catch {
+    const payload = await this.verifyRefreshToken(refreshToken);
+    if (!payload) {
       // Never echo the underlying JWT error back to the caller
       throw new UnauthorizedException('Invalid refresh token');
     }
+    const { sub: userId, sessionId } = payload;
 
     const storedToken = await this.cacheManager.get<string>(
-      this.refreshTokenKey(payload.sub),
+      this.refreshTokenKey(userId, sessionId),
     );
-    if (!storedToken) {
-      // Logged out, password reset, or the chain was already revoked
+    if (
+      !storedToken ||
+      (await this.isSessionRevoked(userId, payload.sessionStartedAt))
+    ) {
+      // Logged out, expired, revoked after a replay, or started before a
+      // password reset
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    const user = await this.usersService.findById(payload.sub);
+    const user = await this.usersService.findById(userId);
     if (!user) {
       throw new UnauthorizedException('User not found');
     }
@@ -124,7 +138,7 @@ export class AuthService {
       // either sees the new token. Honour anything inside the grace window
       // by handing back the live token instead of rotating again.
       const recentlyRotated = await this.cacheManager.get<string>(
-        this.previousRefreshTokenKey(payload.sub),
+        this.previousRefreshTokenKey(userId, sessionId),
       );
       if (recentlyRotated && recentlyRotated === refreshToken) {
         return {
@@ -135,22 +149,27 @@ export class AuthService {
 
       // Outside the window this is a replay of a long-retired token: either
       // it leaked, or an attacker rotated ahead of the real user. There is no
-      // way to tell which party is legitimate, so end every session and make
-      // both re-authenticate.
-      await this.revokeRefreshTokens(payload.sub);
+      // way to tell which party is legitimate, so end the session and make
+      // both re-authenticate. The user's other sessions never shared this
+      // token chain, so they are left alone.
+      await this.revokeSession(userId, sessionId);
       throw new UnauthorizedException(
-        'Refresh token reuse detected; all sessions have been revoked',
+        'Refresh token reuse detected; this session has been revoked',
       );
     }
 
-    const newRefreshToken = await this.generateRefreshToken(user);
+    const newRefreshToken = await this.generateRefreshToken(
+      user,
+      sessionId,
+      payload.sessionStartedAt,
+    );
     await this.cacheManager.set(
-      this.previousRefreshTokenKey(user.id),
+      this.previousRefreshTokenKey(userId, sessionId),
       refreshToken,
       this.REFRESH_ROTATION_GRACE,
     );
     await this.cacheManager.set(
-      this.refreshTokenKey(user.id),
+      this.refreshTokenKey(userId, sessionId),
       newRefreshToken,
       this.getRefreshTokenTtlMs(),
     );
@@ -186,8 +205,16 @@ export class AuthService {
     return this.login(user);
   }
 
-  async logout(userId: string) {
-    await this.revokeRefreshTokens(userId);
+  // The session is found through the refresh token, not the access token, so
+  // logging out still works after the 15-minute access token has expired. A
+  // token that no longer verifies has no live session left to end.
+  async logout(refreshToken?: string | null) {
+    const payload = refreshToken
+      ? await this.verifyRefreshToken(refreshToken)
+      : null;
+    if (payload) {
+      await this.revokeSession(payload.sub, payload.sessionId);
+    }
     return { message: 'Successfully logged out' };
   }
 
@@ -269,7 +296,7 @@ export class AuthService {
     // existing session has to die with the old password. Without this the
     // attacker's refresh token stays valid for its full lifetime and keeps
     // minting access tokens, while the victim is told the reset succeeded.
-    await this.revokeRefreshTokens(user.id);
+    await this.revokeAllSessions(user.id);
   }
 
   async validateToken(token: string): Promise<boolean> {
@@ -286,11 +313,12 @@ export class AuthService {
   // eslint-disable-next-line @typescript-eslint/require-await
   private async generateAccessToken(user: User): Promise<string> {
     //attach user to the jwt payload
-    const payload = {
+    const payload: AccessTokenPayload = {
       email: user.email,
       sub: user.id,
       role: user.role,
       name: user.name,
+      tokenType: 'access',
       iat: Math.floor(Date.now() / 1000),
     };
     return this.jwtService.sign(payload, {
@@ -300,11 +328,19 @@ export class AuthService {
   }
 
   // eslint-disable-next-line @typescript-eslint/require-await
-  private async generateRefreshToken(user: User): Promise<string> {
-    const payload = {
+  private async generateRefreshToken(
+    user: User,
+    sessionId: string,
+    sessionStartedAt: number,
+  ): Promise<string> {
+    const payload: RefreshTokenPayload = {
       email: user.email,
       sub: user.id,
       tokenType: 'refresh',
+      sessionId,
+      sessionStartedAt,
+      // Keeps every rotation a distinct token, even within the same second
+      jti: randomUUID(),
       iat: Math.floor(Date.now() / 1000),
     };
     return this.jwtService.sign(payload, {
@@ -313,21 +349,74 @@ export class AuthService {
     });
   }
 
-  private refreshTokenKey(userId: string): string {
-    return `refresh_token:${userId}`;
+  // Resolves to null for anything that is not a usable refresh token: a bad
+  // signature, an expired token, an access token, or a token issued before
+  // sessions existed
+  private async verifyRefreshToken(
+    token: string,
+  ): Promise<RefreshTokenPayload | null> {
+    try {
+      const payload = await this.jwtService.verifyAsync<RefreshTokenPayload>(
+        token,
+        {
+          secret: this.configService.get('JWT_REFRESH_SECRET'),
+        },
+      );
+      const isRefreshToken =
+        payload.tokenType === 'refresh' &&
+        typeof payload.sessionId === 'string' &&
+        typeof payload.sessionStartedAt === 'number';
+      return isRefreshToken ? payload : null;
+    } catch {
+      return null;
+    }
   }
 
-  private previousRefreshTokenKey(userId: string): string {
-    return `refresh_token_prev:${userId}`;
+  private refreshTokenKey(userId: string, sessionId: string): string {
+    return `refresh_token:${userId}:${sessionId}`;
   }
 
-  // Ends every session for a user: the live token and any token still inside
-  // the rotation grace window.
-  private async revokeRefreshTokens(userId: string): Promise<void> {
+  private previousRefreshTokenKey(userId: string, sessionId: string): string {
+    return `refresh_token_prev:${userId}:${sessionId}`;
+  }
+
+  private sessionsRevokedAtKey(userId: string): string {
+    return `sessions_revoked_at:${userId}`;
+  }
+
+  // Ends one session: its live token and any token still inside the rotation
+  // grace window
+  private async revokeSession(
+    userId: string,
+    sessionId: string,
+  ): Promise<void> {
     await Promise.all([
-      this.cacheManager.del(this.refreshTokenKey(userId)),
-      this.cacheManager.del(this.previousRefreshTokenKey(userId)),
+      this.cacheManager.del(this.refreshTokenKey(userId, sessionId)),
+      this.cacheManager.del(this.previousRefreshTokenKey(userId, sessionId)),
     ]);
+  }
+
+  // Ends every session a user has. Each session has its own cache keys and
+  // the cache cannot list them, so record the moment of revocation instead:
+  // any session that started at or before it is refused at its next refresh.
+  private async revokeAllSessions(userId: string): Promise<void> {
+    await this.cacheManager.set(
+      this.sessionsRevokedAtKey(userId),
+      Date.now(),
+      // Must outlast every refresh token issued before it, including one
+      // minted by a refresh racing this call. After that it guards nothing.
+      2 * this.getRefreshTokenTtlMs(),
+    );
+  }
+
+  private async isSessionRevoked(
+    userId: string,
+    sessionStartedAt: number,
+  ): Promise<boolean> {
+    const revokedAt = await this.cacheManager.get<number>(
+      this.sessionsRevokedAtKey(userId),
+    );
+    return !!revokedAt && sessionStartedAt <= revokedAt;
   }
 
   private async getLoginAttempts(email: string): Promise<number> {

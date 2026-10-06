@@ -6,6 +6,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import Stripe from 'stripe';
 import {
   DataSource,
   In,
@@ -16,6 +17,7 @@ import {
   UpdateResult,
 } from 'typeorm';
 import { Product, ProductStatus } from '../products/entities/product.entity';
+import { ProductCacheService } from '../products/services/product-cache.service';
 import { StripeService } from '../stripe/stripe.service';
 import {
   AuthProvider,
@@ -185,10 +187,31 @@ describe('TransactionService', () => {
       update: jest.Mock;
       increment: jest.Mock;
       count: jest.Mock;
+      createQueryBuilder: jest.Mock;
     };
   };
+  // syncSaleStatus's UPDATE … RETURNING chain, shared by the transaction's
+  // manager and dataSource.manager; `execute` resolves the changed rows
+  let saleStatusQuery: Record<
+    'update' | 'set' | 'where' | 'andWhere' | 'returning' | 'execute',
+    jest.Mock
+  >;
+  let dataSourceManager: { createQueryBuilder: jest.Mock };
+  let productCacheService: { invalidateProductCache: jest.Mock };
 
   beforeEach(async () => {
+    saleStatusQuery = {
+      update: jest.fn().mockReturnThis(),
+      set: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      returning: jest.fn().mockReturnThis(),
+      execute: jest.fn().mockResolvedValue({ raw: [] }),
+    };
+    dataSourceManager = {
+      createQueryBuilder: jest.fn().mockReturnValue(saleStatusQuery),
+    };
+    productCacheService = { invalidateProductCache: jest.fn() };
     queryRunner = {
       connect: jest.fn(),
       startTransaction: jest.fn(),
@@ -201,6 +224,7 @@ describe('TransactionService', () => {
         increment: jest.fn(),
         // No unpaid orders held by default; the cap has its own test
         count: jest.fn().mockResolvedValue(0),
+        createQueryBuilder: jest.fn().mockReturnValue(saleStatusQuery),
       },
     };
 
@@ -255,11 +279,16 @@ describe('TransactionService', () => {
           provide: DataSource,
           useValue: {
             createQueryRunner: jest.fn().mockReturnValue(queryRunner),
+            manager: dataSourceManager,
           },
         },
         {
           provide: ConfigService,
           useValue: { get: jest.fn() },
+        },
+        {
+          provide: ProductCacheService,
+          useValue: productCacheService,
         },
       ],
     }).compile();
@@ -726,6 +755,88 @@ describe('TransactionService', () => {
           customerId: 'cus_existing',
         }),
       );
+    });
+
+    it('replaces a saved customer that no longer exists in Stripe and retries', async () => {
+      const buyer = makeUser({ id: 'buyer-1', stripeCustomerId: 'cus_stale' });
+      const tx = makeTransaction({
+        buyerId: buyer.id,
+        buyer,
+        paymentStatus: PaymentStatus.PENDING,
+      });
+      jest.spyOn(service, 'findOneEntity').mockResolvedValue(tx);
+
+      // What Stripe returns once STRIPE_SECRET_KEY belongs to another account
+      stripeService.createPaymentIntent
+        .mockRejectedValueOnce(
+          new Stripe.errors.StripeInvalidRequestError({
+            type: 'invalid_request_error',
+            code: 'resource_missing',
+            param: 'customer',
+            message: "No such customer: 'cus_stale'",
+          }),
+        )
+        .mockResolvedValueOnce({ id: 'pi_123', client_secret: 'secret_123' });
+      stripeService.createCustomer.mockResolvedValue({ id: 'cus_new' });
+      userRepository.update?.mockResolvedValue(toUpdateResult(1));
+      transactionRepository.update?.mockResolvedValue(toUpdateResult(1));
+
+      const result = await service.createPaymentIntent(
+        paymentIntentDto,
+        buyer.id,
+      );
+
+      expect(stripeService.createPaymentIntent).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ customerId: 'cus_stale' }),
+      );
+      expect(stripeService.createPaymentIntent).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ customerId: 'cus_new' }),
+      );
+      expect(userRepository.update).toHaveBeenCalledWith(buyer.id, {
+        stripeCustomerId: 'cus_new',
+      });
+      expect(transactionRepository.update).toHaveBeenCalledWith(tx.id, {
+        paymentIntentId: 'pi_123',
+      });
+      expect(result).toEqual({
+        clientSecret: 'secret_123',
+        transactionId: tx.id,
+      });
+    });
+
+    it('keeps the saved customer when Stripe fails for another reason', async () => {
+      const buyer = makeUser({
+        id: 'buyer-1',
+        stripeCustomerId: 'cus_existing',
+      });
+      const tx = makeTransaction({
+        buyerId: buyer.id,
+        buyer,
+        paymentStatus: PaymentStatus.PENDING,
+      });
+      jest.spyOn(service, 'findOneEntity').mockResolvedValue(tx);
+
+      stripeService.createPaymentIntent.mockRejectedValue(
+        new Stripe.errors.StripeInvalidRequestError({
+          type: 'invalid_request_error',
+          code: 'amount_too_small',
+          param: 'amount',
+          message: 'Amount must be at least ฿10.00 thb',
+        }),
+      );
+
+      await expect(
+        service.createPaymentIntent(paymentIntentDto, buyer.id),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Payment intent creation failed: Amount must be at least ฿10.00 thb',
+        ),
+      );
+      expect(stripeService.createPaymentIntent).toHaveBeenCalledTimes(1);
+      expect(stripeService.createCustomer).not.toHaveBeenCalled();
+      expect(userRepository.update).not.toHaveBeenCalled();
     });
   });
 
@@ -1480,6 +1591,254 @@ describe('TransactionService', () => {
 
       await expect(service.expirePendingTransactions()).resolves.not.toThrow();
       expect(queryRunner.commitTransaction).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // The SQL of each move is covered against Postgres; these pin down where
+  // every flow runs it relative to its commit, and what the cache sees
+  describe('listing sale status', () => {
+    const firstCall = (mock: jest.Mock) => mock.mock.invocationCallOrder[0];
+    const committedAt = () => firstCall(queryRunner.commitTransaction);
+    const reopenCall = [
+      Product,
+      { id: In(['product-1']), status: ProductStatus.SOLD, quantity: 0 },
+      { status: ProductStatus.ACTIVE },
+    ];
+
+    it('reserves a listing inside the checkout that takes its last unit', async () => {
+      const buyer = makeUser({ id: 'buyer-1' });
+      const product = makeProduct({ id: 'product-1', quantity: 1 });
+      const tx = makeTransaction({ id: 'txn-1', buyer, buyerId: buyer.id });
+      const savedItem = makeTransactionItem({ quantity: 1 });
+      userRepository.findOne?.mockResolvedValue(buyer);
+      productRepository.find?.mockResolvedValue([product]);
+      transactionRepository.create?.mockReturnValue(tx);
+      transactionItemRepository.create?.mockImplementation(
+        (payload: TransactionItem): TransactionItem => payload,
+      );
+      queryRunner.manager.save
+        .mockResolvedValueOnce(tx)
+        .mockResolvedValueOnce(savedItem);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      jest.spyOn(service, 'findOne').mockResolvedValue(tx);
+
+      await service.createTransaction(buyer.id, {
+        items: [{ productId: 'product-1', quantity: 1 }],
+        shippingInfo: { recipientName: 'Buyer', phone: '+66', address: 'BKK' },
+      });
+
+      expect(saleStatusQuery.where).toHaveBeenCalledWith('id IN (:...ids)', {
+        ids: ['product-1'],
+      });
+      expect(saleStatusQuery.set).toHaveBeenCalledWith({
+        status: ProductStatus.RESERVED,
+      });
+      expect(firstCall(queryRunner.manager.createQueryBuilder)).toBeLessThan(
+        committedAt(),
+      );
+      expect(productCacheService.invalidateProductCache).toHaveBeenCalledWith(
+        'product-1',
+        'seller-1',
+      );
+      expect(
+        firstCall(productCacheService.invalidateProductCache),
+      ).toBeGreaterThan(committedAt());
+    });
+
+    describe('on payment', () => {
+      const pendingTx = () =>
+        makeTransaction({
+          id: 'txn-1',
+          paymentIntentId: 'pi_123',
+          paymentStatus: PaymentStatus.PENDING,
+          items: [makeTransactionItem()],
+        });
+
+      beforeEach(() => {
+        jest
+          .spyOn(service, 'findOne')
+          .mockResolvedValueOnce(pendingTx())
+          .mockResolvedValueOnce(
+            makeTransaction({
+              ...pendingTx(),
+              paymentStatus: PaymentStatus.PAID,
+            }),
+          );
+        stripeService.retrievePaymentIntent.mockResolvedValue({
+          id: 'pi_123',
+          status: 'succeeded',
+        });
+        queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      });
+
+      // Inside the transaction, two orders paying for a listing's last units
+      // at once would each still see the other as pending
+      it('marks listings sold only after the payment commits', async () => {
+        await service.confirmPayment('txn-1', 'pi_123', 'buyer-1');
+
+        expect(queryRunner.manager.createQueryBuilder).not.toHaveBeenCalled();
+        expect(firstCall(dataSourceManager.createQueryBuilder)).toBeGreaterThan(
+          committedAt(),
+        );
+        expect(saleStatusQuery.set).toHaveBeenCalledWith({
+          status: ProductStatus.SOLD,
+        });
+        expect(productCacheService.invalidateProductCache).toHaveBeenCalledWith(
+          'product-1',
+          'seller-1',
+        );
+      });
+
+      it('still confirms the payment when the status update fails', async () => {
+        saleStatusQuery.execute.mockRejectedValue(
+          new Error('connection reset'),
+        );
+
+        const result = await service.confirmPayment(
+          'txn-1',
+          'pi_123',
+          'buyer-1',
+        );
+
+        expect(result.paymentStatus).toBe(PaymentStatus.PAID);
+        expect(queryRunner.rollbackTransaction).not.toHaveBeenCalled();
+      });
+    });
+
+    it('reopens a sold-out listing before a paid cancellation restores its stock', async () => {
+      const paidTx = makeTransaction({
+        id: 'txn-1',
+        paymentIntentId: 'pi_paid_123',
+        paymentStatus: PaymentStatus.PAID,
+        items: [makeTransactionItem({ status: ItemStatus.PAID })],
+      });
+      jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+      stripeService.createRefund.mockResolvedValue({ id: 're_1' });
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+
+      await service.cancelTransaction('txn-1', 'buyer-1');
+
+      expect(queryRunner.manager.update).toHaveBeenCalledWith(...reopenCall);
+      const reopenedAt = (
+        queryRunner.manager.update.mock.calls as unknown[][]
+      ).findIndex((call) => call[0] === Product);
+      expect(
+        queryRunner.manager.update.mock.invocationCallOrder[reopenedAt],
+      ).toBeLessThan(firstCall(queryRunner.manager.increment));
+      expect(firstCall(queryRunner.manager.createQueryBuilder)).toBeLessThan(
+        committedAt(),
+      );
+    });
+
+    // A pending order only held the listing; a SOLD one was the seller's call
+    it('does not reopen listings when an unpaid order is cancelled', async () => {
+      const pendingTx = makeTransaction({
+        id: 'txn-1',
+        paymentStatus: PaymentStatus.PENDING,
+        items: [makeTransactionItem()],
+      });
+      jest.spyOn(service, 'findOne').mockResolvedValue(pendingTx);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+
+      await service.cancelTransaction('txn-1', 'buyer-1');
+
+      expect(queryRunner.manager.update).not.toHaveBeenCalledWith(
+        ...reopenCall,
+      );
+      // Its RESERVED listing still goes back to ACTIVE via the sync
+      expect(firstCall(queryRunner.manager.createQueryBuilder)).toBeLessThan(
+        committedAt(),
+      );
+    });
+
+    it('reopens only the listings of unshipped items on an admin refund', async () => {
+      const paidTx = makeTransaction({
+        id: 'txn-1',
+        paymentIntentId: 'pi_done_123',
+        paymentStatus: PaymentStatus.PAID,
+        items: [
+          makeTransactionItem({ status: ItemStatus.PAID }),
+          makeTransactionItem({
+            id: 'item-2',
+            productId: 'product-2',
+            status: ItemStatus.SHIPPED,
+          }),
+        ],
+      });
+      jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+      stripeService.createRefund.mockResolvedValue({ id: 're_admin_1' });
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+
+      await service.updateTransaction('txn-1', {
+        paymentStatus: PaymentStatus.REFUNDED,
+      });
+
+      expect(queryRunner.manager.update).toHaveBeenCalledWith(...reopenCall);
+      expect(saleStatusQuery.where).toHaveBeenCalledWith('id IN (:...ids)', {
+        ids: ['product-1'],
+      });
+      expect(productCacheService.invalidateProductCache).toHaveBeenCalledTimes(
+        1,
+      );
+    });
+
+    it('puts listings of expired orders back on sale before committing', async () => {
+      transactionRepository.find?.mockResolvedValue([
+        makeTransaction({
+          id: 'txn-1',
+          paymentStatus: PaymentStatus.PENDING,
+          items: [makeTransactionItem()],
+        }),
+      ]);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+
+      await service.expirePendingTransactions();
+
+      expect(saleStatusQuery.where).toHaveBeenCalledWith('id IN (:...ids)', {
+        ids: ['product-1'],
+      });
+      expect(firstCall(queryRunner.manager.createQueryBuilder)).toBeLessThan(
+        committedAt(),
+      );
+      expect(productCacheService.invalidateProductCache).toHaveBeenCalledWith(
+        'product-1',
+        'seller-1',
+      );
+    });
+
+    it('reconciles stuck listings and clears the cache only for those it changed', async () => {
+      productRepository.find?.mockResolvedValue([
+        { id: 'product-stuck', sellerId: 'seller-1' },
+        { id: 'product-held', sellerId: 'seller-2' },
+      ]);
+      // Moves run in order: to ACTIVE, to RESERVED, to SOLD
+      saleStatusQuery.execute
+        .mockResolvedValueOnce({ raw: [] })
+        .mockResolvedValueOnce({ raw: [] })
+        .mockResolvedValueOnce({ raw: [{ id: 'product-stuck' }] });
+
+      await service.reconcileSaleStatuses();
+
+      expect(productRepository.find).toHaveBeenCalledWith({
+        select: { id: true, sellerId: true },
+        where: [
+          { status: ProductStatus.RESERVED },
+          { status: ProductStatus.ACTIVE, quantity: 0 },
+        ],
+      });
+      expect(productCacheService.invalidateProductCache).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(productCacheService.invalidateProductCache).toHaveBeenCalledWith(
+        'product-stuck',
+        'seller-1',
+      );
+    });
+
+    it('never throws from the reconcile cron', async () => {
+      productRepository.find?.mockRejectedValue(new Error('db down'));
+
+      await expect(service.reconcileSaleStatuses()).resolves.toBeUndefined();
     });
   });
 });

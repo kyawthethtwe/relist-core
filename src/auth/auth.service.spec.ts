@@ -9,7 +9,7 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { Test, TestingModule } from '@nestjs/testing';
 import * as bcrypt from 'bcrypt';
-import { Cache } from 'cache-manager';
+import { Cache, createCache } from 'cache-manager';
 import { EmailService } from 'src/email/email.service';
 import { UsersService } from 'src/users/users.service';
 import {
@@ -170,7 +170,7 @@ describe('AuthService', () => {
   });
 
   describe('login', () => {
-    it('returns access/refresh tokens and stores refresh token in cache', async () => {
+    it('returns access/refresh tokens and stores the refresh token under a new session', async () => {
       const user = makeUser();
       jwtService.sign
         .mockReturnValueOnce('access-token')
@@ -179,10 +179,12 @@ describe('AuthService', () => {
       const result = await service.login(user);
 
       expect(cacheManager.set).toHaveBeenCalledWith(
-        `refresh_token:${user.id}`,
+        expect.stringMatching(/^refresh_token:user-1:[0-9a-f-]{36}$/),
         'refresh-token',
         7 * 24 * 60 * 60 * 1000,
       );
+      // Other sessions are none of a new login's business
+      expect(cacheManager.del).not.toHaveBeenCalled();
       expect(result).toEqual({
         access_token: 'access-token',
         refresh_token: 'refresh-token',
@@ -197,6 +199,49 @@ describe('AuthService', () => {
         },
       });
     });
+
+    it('signs typed tokens and keys the session by the id inside the refresh token', async () => {
+      const user = makeUser();
+
+      await service.login(user);
+
+      const [[accessPayload, accessOptions], [refreshPayload, refreshOptions]] =
+        jwtService.sign.mock.calls as [
+          [Record<string, unknown>, { secret: string }],
+          [Record<string, unknown>, { secret: string }],
+        ];
+      expect(accessPayload).toMatchObject({
+        sub: user.id,
+        role: user.role,
+        tokenType: 'access',
+      });
+      expect(accessOptions.secret).toBe('jwt-secret');
+      expect(refreshPayload).toMatchObject({
+        sub: user.id,
+        tokenType: 'refresh',
+      });
+      expect(typeof refreshPayload.sessionId).toBe('string');
+      expect(typeof refreshPayload.sessionStartedAt).toBe('number');
+      expect(refreshOptions.secret).toBe('jwt-refresh-secret');
+
+      const [key] = cacheManager.set.mock.calls[0] as [string];
+      expect(key).toBe(
+        `refresh_token:${user.id}:${String(refreshPayload.sessionId)}`,
+      );
+    });
+
+    it('gives every login its own session', async () => {
+      const user = makeUser();
+
+      await service.login(user);
+      await service.login(user);
+
+      const [[firstKey], [secondKey]] = cacheManager.set.mock.calls as [
+        [string],
+        [string],
+      ];
+      expect(firstKey).not.toBe(secondKey);
+    });
   });
 
   describe('refreshToken', () => {
@@ -204,8 +249,19 @@ describe('AuthService', () => {
       sub: 'user-1',
       email: 'user@test.com',
       tokenType: 'refresh',
+      sessionId: 'session-1',
+      sessionStartedAt: 1_000,
+      jti: 'jti-1',
       iat: 123,
     };
+    const liveKey = 'refresh_token:user-1:session-1';
+    const previousKey = 'refresh_token_prev:user-1:session-1';
+
+    // Serves cache reads from a fixed set of entries; anything else misses
+    const cacheHolds = (entries: Record<string, unknown>) =>
+      cacheManager.get.mockImplementation((key: string) =>
+        Promise.resolve(entries[key] ?? null),
+      );
 
     // Both tokens come from jwtService.sign; tell them apart by which secret
     // the caller signed with.
@@ -217,10 +273,10 @@ describe('AuthService', () => {
             : 'new-access-token',
       );
 
-    it('rotates the refresh token and returns both tokens', async () => {
+    it('rotates the refresh token within its session and returns both tokens', async () => {
       const token = 'refresh-token';
       jwtService.verifyAsync.mockResolvedValue(refreshPayload);
-      cacheManager.get.mockResolvedValue(token);
+      cacheHolds({ [liveKey]: token });
       usersService.findById.mockResolvedValue(
         makeUser({ id: refreshPayload.sub }),
       );
@@ -238,27 +294,35 @@ describe('AuthService', () => {
 
       // The presented token is retired into the grace window...
       expect(cacheManager.set).toHaveBeenCalledWith(
-        'refresh_token_prev:user-1',
+        previousKey,
         token,
         30 * 1000,
       );
-      // ...and replaced as the live token
+      // ...and replaced as the session's live token
       expect(cacheManager.set).toHaveBeenCalledWith(
-        'refresh_token:user-1',
+        liveKey,
         'new-refresh-token',
         expect.any(Number),
       );
+
+      // The successor stays in the same session, with the same start time
+      const refreshSign = (
+        jwtService.sign.mock.calls as [
+          Record<string, unknown>,
+          { secret: string },
+        ][]
+      ).find(([, options]) => options.secret === 'jwt-refresh-secret');
+      expect(refreshSign?.[0]).toMatchObject({
+        sessionId: 'session-1',
+        sessionStartedAt: 1_000,
+      });
     });
 
     // Two tabs share one cookie, so both can refresh before either sees the
     // new token. That must not look like an attack.
     it('accepts a just-rotated token within the grace window without rotating again', async () => {
       jwtService.verifyAsync.mockResolvedValue(refreshPayload);
-      cacheManager.get.mockImplementation((key: string) =>
-        key === 'refresh_token:user-1'
-          ? Promise.resolve('live-token')
-          : Promise.resolve('stale-token'),
-      );
+      cacheHolds({ [liveKey]: 'live-token', [previousKey]: 'stale-token' });
       usersService.findById.mockResolvedValue(
         makeUser({ id: refreshPayload.sub }),
       );
@@ -275,32 +339,29 @@ describe('AuthService', () => {
       expect(cacheManager.del).not.toHaveBeenCalled();
     });
 
-    it('revokes every session when a long-retired token is replayed', async () => {
+    it('revokes only the replayed session when a long-retired token comes back', async () => {
       jwtService.verifyAsync.mockResolvedValue(refreshPayload);
-      cacheManager.get.mockImplementation((key: string) =>
-        key === 'refresh_token:user-1'
-          ? Promise.resolve('live-token')
-          : Promise.resolve(undefined),
-      );
+      cacheHolds({ [liveKey]: 'live-token' });
       usersService.findById.mockResolvedValue(
         makeUser({ id: refreshPayload.sub }),
       );
 
       await expect(service.refreshToken('leaked-token')).rejects.toThrow(
         new UnauthorizedException(
-          'Refresh token reuse detected; all sessions have been revoked',
+          'Refresh token reuse detected; this session has been revoked',
         ),
       );
 
-      expect(cacheManager.del).toHaveBeenCalledWith('refresh_token:user-1');
-      expect(cacheManager.del).toHaveBeenCalledWith(
-        'refresh_token_prev:user-1',
-      );
+      // The user's other sessions never shared this chain, so only this
+      // session's keys go
+      expect(cacheManager.del).toHaveBeenCalledTimes(2);
+      expect(cacheManager.del).toHaveBeenCalledWith(liveKey);
+      expect(cacheManager.del).toHaveBeenCalledWith(previousKey);
     });
 
-    it('throws when no token is stored for the user', async () => {
+    it('throws when no token is stored for the session', async () => {
       jwtService.verifyAsync.mockResolvedValue(refreshPayload);
-      cacheManager.get.mockResolvedValue(undefined);
+      cacheHolds({});
 
       await expect(service.refreshToken('refresh-token')).rejects.toThrow(
         new UnauthorizedException('Invalid refresh token'),
@@ -309,18 +370,69 @@ describe('AuthService', () => {
     });
 
     it('throws when user for refresh token no longer exists', async () => {
+      jwtService.verifyAsync.mockResolvedValue(refreshPayload);
+      cacheHolds({ [liveKey]: 'refresh-token' });
+      usersService.findById.mockResolvedValue(null);
+
+      await expect(service.refreshToken('refresh-token')).rejects.toThrow(
+        UnauthorizedException,
+      );
+    });
+
+    it('rejects a token that is not a refresh token', async () => {
+      jwtService.verifyAsync.mockResolvedValue({
+        ...refreshPayload,
+        tokenType: 'access',
+      });
+
+      await expect(service.refreshToken('access-token')).rejects.toThrow(
+        new UnauthorizedException('Invalid refresh token'),
+      );
+      expect(cacheManager.get).not.toHaveBeenCalled();
+    });
+
+    // Tokens minted before per-login sessions carry no session to rotate in
+    it('rejects a refresh token that belongs to no session', async () => {
       jwtService.verifyAsync.mockResolvedValue({
         sub: 'user-1',
         email: 'user@test.com',
         tokenType: 'refresh',
         iat: 123,
       });
-      cacheManager.get.mockResolvedValue('refresh-token');
-      usersService.findById.mockResolvedValue(null);
+
+      await expect(service.refreshToken('old-token')).rejects.toThrow(
+        new UnauthorizedException('Invalid refresh token'),
+      );
+    });
+
+    it('rejects a session that started before every session was revoked', async () => {
+      jwtService.verifyAsync.mockResolvedValue(refreshPayload);
+      cacheHolds({
+        [liveKey]: 'refresh-token',
+        'sessions_revoked_at:user-1': 2_000,
+      });
 
       await expect(service.refreshToken('refresh-token')).rejects.toThrow(
-        UnauthorizedException,
+        new UnauthorizedException('Invalid refresh token'),
       );
+      expect(usersService.findById).not.toHaveBeenCalled();
+    });
+
+    it('keeps a session that started after every session was revoked', async () => {
+      jwtService.verifyAsync.mockResolvedValue(refreshPayload);
+      cacheHolds({
+        [liveKey]: 'refresh-token',
+        'sessions_revoked_at:user-1': 500,
+      });
+      usersService.findById.mockResolvedValue(
+        makeUser({ id: refreshPayload.sub }),
+      );
+      signDistinctTokens();
+
+      await expect(service.refreshToken('refresh-token')).resolves.toEqual({
+        access_token: 'new-access-token',
+        refresh_token: 'new-refresh-token',
+      });
     });
   });
 
@@ -378,11 +490,42 @@ describe('AuthService', () => {
   });
 
   describe('logout', () => {
-    it('deletes refresh token from cache', async () => {
-      const result = await service.logout('user-1');
+    it('ends only the session named by the refresh token', async () => {
+      jwtService.verifyAsync.mockResolvedValue({
+        sub: 'user-1',
+        email: 'user@test.com',
+        tokenType: 'refresh',
+        sessionId: 'session-1',
+        sessionStartedAt: 1_000,
+        jti: 'jti-1',
+        iat: 123,
+      });
 
-      expect(cacheManager.del).toHaveBeenCalledWith('refresh_token:user-1');
+      const result = await service.logout('refresh-token');
+
+      expect(jwtService.verifyAsync).toHaveBeenCalledWith('refresh-token', {
+        secret: 'jwt-refresh-secret',
+      });
+      expect(cacheManager.del).toHaveBeenCalledTimes(2);
+      expect(cacheManager.del).toHaveBeenCalledWith(
+        'refresh_token:user-1:session-1',
+      );
+      expect(cacheManager.del).toHaveBeenCalledWith(
+        'refresh_token_prev:user-1:session-1',
+      );
       expect(result).toEqual({ message: 'Successfully logged out' });
+    });
+
+    it('succeeds without revoking anything when no usable refresh token is presented', async () => {
+      jwtService.verifyAsync.mockRejectedValue(new Error('jwt expired'));
+
+      await expect(service.logout('expired-token')).resolves.toEqual({
+        message: 'Successfully logged out',
+      });
+      await expect(service.logout(null)).resolves.toEqual({
+        message: 'Successfully logged out',
+      });
+      expect(cacheManager.del).not.toHaveBeenCalled();
     });
   });
 
@@ -501,13 +644,19 @@ describe('AuthService', () => {
       const user = makeUser();
       usersService.findByEmail.mockResolvedValue(user);
       cacheManager.get.mockResolvedValue(await bcrypt.hash('token-123', 10));
+      const before = Date.now();
 
       await service.resetPassword(user.email, 'token-123', 'Strong1!');
 
-      expect(cacheManager.del).toHaveBeenCalledWith(`refresh_token:${user.id}`);
-      expect(cacheManager.del).toHaveBeenCalledWith(
-        `refresh_token_prev:${user.id}`,
-      );
+      // Sessions have a key each and cannot be listed, so the reset records
+      // when it happened and refresh refuses any session that started earlier
+      const markerCall = (
+        cacheManager.set.mock.calls as [string, unknown, number][]
+      ).find(([key]) => key === `sessions_revoked_at:${user.id}`);
+      expect(markerCall).toBeDefined();
+      const [, revokedAt, ttl] = markerCall!;
+      expect(revokedAt).toBeGreaterThanOrEqual(before);
+      expect(ttl).toBe(2 * 7 * 24 * 60 * 60 * 1000);
     });
   });
 
@@ -523,5 +672,146 @@ describe('AuthService', () => {
 
       await expect(service.validateToken('access-token')).resolves.toBe(false);
     });
+  });
+
+  describe('configuration', () => {
+    const buildWith = (secrets: Record<string, string>) =>
+      new AuthService(
+        usersService as unknown as UsersService,
+        jwtService as unknown as JwtService,
+        { get: (key: string) => secrets[key] } as unknown as ConfigService,
+        emailService as unknown as EmailService,
+        cacheManager as unknown as Cache,
+      );
+
+    it('refuses to start without a refresh secret', () => {
+      expect(() => buildWith({ JWT_SECRET: 'jwt-secret' })).toThrow(
+        'JWT_REFRESH_SECRET is not defined in the configuration',
+      );
+    });
+
+    it('refuses to start when both token kinds would share one secret', () => {
+      expect(() =>
+        buildWith({ JWT_SECRET: 'same', JWT_REFRESH_SECRET: 'same' }),
+      ).toThrow('JWT_REFRESH_SECRET must be different from JWT_SECRET');
+    });
+  });
+});
+
+// The tests above stub the JWT service and the cache. These run the real
+// ones, so a session bug cannot hide behind a mock.
+describe('AuthService sessions (real JwtService and cache)', () => {
+  const config: Record<string, string> = {
+    JWT_SECRET: 'access-secret',
+    JWT_REFRESH_SECRET: 'refresh-secret',
+    JWT_EXPIRES_IN: '15m',
+    REFRESH_TOKEN_EXPIRES_IN: '7d',
+    APP_URL: 'http://localhost:3000',
+  };
+  const user = makeUser();
+  let service: AuthService;
+  let emailService: { sendEmail: jest.Mock };
+  let now: number;
+
+  // Moves the clock on, so steps that compare timestamps never share a
+  // millisecond
+  const tick = () => {
+    now += 1000;
+  };
+
+  beforeEach(() => {
+    now = Date.now();
+    jest.spyOn(Date, 'now').mockImplementation(() => now);
+    emailService = { sendEmail: jest.fn().mockResolvedValue(undefined) };
+    service = new AuthService(
+      {
+        findById: jest.fn().mockResolvedValue(user),
+        findByEmail: jest.fn().mockResolvedValue(user),
+        updatePassword: jest.fn().mockResolvedValue(undefined),
+      } as unknown as UsersService,
+      new JwtService({ secret: config.JWT_SECRET }),
+      { get: (key: string) => config[key] } as unknown as ConfigService,
+      emailService as unknown as EmailService,
+      createCache(),
+    );
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  // The bug this layout fixes: one refresh token per user meant the phone's
+  // login retired the laptop's token, and the laptop's next refresh then
+  // looked like a replay and logged both out
+  it('keeps the first device signed in after a second device logs in', async () => {
+    const laptop = await service.login(user);
+    tick();
+    const phone = await service.login(user);
+    tick();
+
+    await expect(
+      service.refreshToken(laptop.refresh_token),
+    ).resolves.toHaveProperty('refresh_token');
+    await expect(
+      service.refreshToken(phone.refresh_token),
+    ).resolves.toHaveProperty('refresh_token');
+  });
+
+  it('revokes only the session whose retired token is replayed', async () => {
+    const laptop = await service.login(user);
+    const phone = await service.login(user);
+
+    // Two rotations push the laptop's first token out of the grace slot
+    const rotated = await service.refreshToken(laptop.refresh_token);
+    const latest = await service.refreshToken(rotated.refresh_token);
+
+    await expect(service.refreshToken(laptop.refresh_token)).rejects.toThrow(
+      'Refresh token reuse detected',
+    );
+    await expect(service.refreshToken(latest.refresh_token)).rejects.toThrow(
+      UnauthorizedException,
+    );
+    await expect(
+      service.refreshToken(phone.refresh_token),
+    ).resolves.toHaveProperty('refresh_token');
+  });
+
+  it('logs out one device without touching the other', async () => {
+    const laptop = await service.login(user);
+    const phone = await service.login(user);
+
+    await service.logout(laptop.refresh_token);
+
+    await expect(service.refreshToken(laptop.refresh_token)).rejects.toThrow(
+      UnauthorizedException,
+    );
+    await expect(
+      service.refreshToken(phone.refresh_token),
+    ).resolves.toHaveProperty('refresh_token');
+  });
+
+  it('ends every earlier session on password reset, but not later logins', async () => {
+    const laptop = await service.login(user);
+    const phone = await service.login(user);
+    tick();
+
+    await service.requestPasswordReset(user.email);
+    const [{ html }] = emailService.sendEmail.mock.calls[0] as [
+      { html: string },
+    ];
+    const resetToken = /token=([^&"]+)/.exec(html)?.[1] ?? '';
+    await service.resetPassword(user.email, resetToken, 'NewStrong1!');
+    tick();
+    const afterReset = await service.login(user);
+
+    await expect(service.refreshToken(laptop.refresh_token)).rejects.toThrow(
+      UnauthorizedException,
+    );
+    await expect(service.refreshToken(phone.refresh_token)).rejects.toThrow(
+      UnauthorizedException,
+    );
+    await expect(
+      service.refreshToken(afterReset.refresh_token),
+    ).resolves.toHaveProperty('refresh_token');
   });
 });
