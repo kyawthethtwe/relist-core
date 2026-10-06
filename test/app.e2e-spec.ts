@@ -19,6 +19,7 @@ import { StripeWebhookController } from '../src/stripe/stripe-webhook.controller
 import { TransactionController } from '../src/transaction/transaction.controller';
 import { TransactionService } from '../src/transaction/transaction.service';
 import { UserRole } from '../src/users/entities/user/user.entity';
+import { UsersService } from '../src/users/users.service';
 
 const getHeaderValue = (
   value: string | string[] | undefined,
@@ -219,6 +220,7 @@ describe('Critical Flows (e2e)', () => {
       ],
       providers: [
         { provide: AuthService, useValue: authService },
+        { provide: UsersService, useValue: { getMe: jest.fn() } },
         { provide: TransactionService, useValue: transactionService },
         { provide: StripeService, useValue: stripeService },
         {
@@ -430,19 +432,23 @@ describe('Critical Flows (e2e)', () => {
         .get('/transaction/my-purchases')
         .set('Authorization', 'Bearer test-token')
         .set('x-user-id', 'buyer-1')
-        .query({ status: 'paid' })
+        .query({ paymentStatus: 'paid' })
         .expect(200);
 
-      expect(transactionService.findAll).toHaveBeenCalledWith({
-        status: 'paid',
-        buyerId: 'buyer-1',
-        page: 1,
-        limit: 10,
-      });
+      expect(transactionService.findAll).toHaveBeenCalledWith(
+        {
+          paymentStatus: 'paid',
+          buyerId: 'buyer-1',
+          page: 1,
+          limit: 10,
+        },
+        'buyer-1',
+        UserRole.USER,
+      );
       expect(response.body).toEqual({
         items: [],
         query: {
-          status: 'paid',
+          paymentStatus: 'paid',
           buyerId: 'buyer-1',
           page: 1,
           limit: 10,
@@ -455,15 +461,19 @@ describe('Critical Flows (e2e)', () => {
         .get('/transaction/my-sales')
         .set('Authorization', 'Bearer test-token')
         .set('x-user-id', 'seller-1')
-        .query({ status: 'shipping' })
+        .query({ fulfillmentStatus: 'in_transit' })
         .expect(200);
 
-      expect(transactionService.findAll).toHaveBeenCalledWith({
-        status: 'shipping',
-        sellerId: 'seller-1',
-        page: 1,
-        limit: 10,
-      });
+      expect(transactionService.findAll).toHaveBeenCalledWith(
+        {
+          fulfillmentStatus: 'in_transit',
+          sellerId: 'seller-1',
+          page: 1,
+          limit: 10,
+        },
+        'seller-1',
+        UserRole.USER,
+      );
     });
 
     it('returns sales items for authenticated seller', async () => {
@@ -471,17 +481,17 @@ describe('Critical Flows (e2e)', () => {
         .get('/transaction/my-sales-items')
         .set('Authorization', 'Bearer test-token')
         .set('x-user-id', 'seller-1')
-        .query({ status: 'shipping' })
+        .query({ itemStatus: 'shipped' })
         .expect(200);
 
       expect(transactionService.getSaleItems).toHaveBeenCalledWith('seller-1', {
-        status: 'shipping',
+        itemStatus: 'shipped',
         page: 1,
         limit: 10,
       });
       expect(response.body).toEqual({
         items: [{ id: 'item-1', sellerId: 'seller-1', status: 'processing' }],
-        query: { status: 'shipping', page: 1, limit: 10 },
+        query: { itemStatus: 'shipped', page: 1, limit: 10 },
       });
     });
 
