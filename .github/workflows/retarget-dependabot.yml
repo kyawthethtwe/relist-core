@@ -1,0 +1,46 @@
+# Dependabot security updates always open against the default branch and
+# ignore `target-branch`, so move them onto dev, where every change lands first.
+name: Retarget Dependabot PRs to dev
+
+on:
+  # Runs from the base branch's copy of this file with a writable token.
+  # Safe because it never checks out or runs the PR's code.
+  pull_request_target:
+    types: [opened, reopened]
+    branches: [master]
+  # Manual sweep for Dependabot PRs that were opened before this workflow existed.
+  workflow_dispatch:
+
+permissions:
+  pull-requests: write
+
+env:
+  FROM_BRANCH: master
+  TO_BRANCH: dev
+
+jobs:
+  retarget:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Change base branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            prs=$(gh pr list --app dependabot --base "$FROM_BRANCH" --state open --limit 100 --json number --jq '.[].number')
+          else
+            prs="$PR_NUMBER"
+          fi
+
+          if [ -z "$prs" ]; then
+            echo "No open Dependabot PRs target $FROM_BRANCH."
+            exit 0
+          fi
+
+          for pr in $prs; do
+            gh api --method PATCH "repos/$GH_REPO/pulls/$pr" -f base="$TO_BRANCH" --silent
+            echo "Retargeted #$pr: $FROM_BRANCH -> $TO_BRANCH"
+          done
