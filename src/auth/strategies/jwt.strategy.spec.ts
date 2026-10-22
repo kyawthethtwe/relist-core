@@ -1,6 +1,8 @@
+import { UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Request } from 'express';
 import { UserRole } from '../../users/entities/user/user.entity';
+import { AccessTokenPayload } from '../interfaces/jwt-payload.interface';
 import { JwtStrategy } from './jwt.strategy';
 
 type JwtExtractorHost = {
@@ -107,6 +109,8 @@ describe('JwtStrategy', () => {
       email: 'user@test.com',
       role: UserRole.ADMIN,
       name: 'Admin',
+      tokenType: 'access',
+      iat: 123,
     });
 
     expect(result).toEqual({
@@ -115,5 +119,26 @@ describe('JwtStrategy', () => {
       role: UserRole.ADMIN,
       name: 'Admin',
     });
+  });
+
+  // If the two secrets are ever shared again, the signature alone would let
+  // a refresh token through, so the claim is what keeps it out
+  it('rejects a refresh token presented as an access token', async () => {
+    const configService = {
+      get: jest.fn().mockImplementation((key: string) => {
+        if (key === 'JWT_SECRET') return 'jwt-secret';
+        return undefined;
+      }),
+    } as unknown as ConfigService;
+    const strategy = new JwtStrategy(configService);
+
+    await expect(
+      strategy.validate({
+        sub: 'user-1',
+        email: 'user@test.com',
+        tokenType: 'refresh',
+        iat: 123,
+      } as unknown as AccessTokenPayload),
+    ).rejects.toThrow(UnauthorizedException);
   });
 });

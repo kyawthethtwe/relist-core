@@ -1,15 +1,10 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { Request } from 'express';
 import { UserRole } from '../../users/entities/user/user.entity';
-interface JwtPayload {
-  sub: string;
-  email: string;
-  role: UserRole;
-  name: string;
-}
+import { AccessTokenPayload } from '../interfaces/jwt-payload.interface';
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
   constructor(configService: ConfigService) {
@@ -45,8 +40,14 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   //attach user to the request object
   // eslint-disable-next-line @typescript-eslint/require-await
   async validate(
-    payload: JwtPayload,
+    payload: AccessTokenPayload,
   ): Promise<{ id: string; email: string; role: UserRole; name: string }> {
+    // Refresh tokens are signed with their own secret, but check the claim as
+    // well: if a deployment ever shares the secret again, a stolen refresh
+    // token would otherwise work as a week-long API credential
+    if (payload.tokenType !== 'access') {
+      throw new UnauthorizedException();
+    }
     return {
       id: payload.sub,
       email: payload.email,

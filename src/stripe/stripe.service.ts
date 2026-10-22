@@ -55,6 +55,17 @@ export class StripeService {
     return await this.stripe.customers.create(createCustomerDto);
   }
 
+  // "No such customer" on a call that references a saved customer id: the id
+  // was issued under another Stripe account (STRIPE_SECRET_KEY changed, e.g.
+  // a new sandbox) or the customer was deleted in the dashboard
+  static isMissingCustomerError(error: unknown): boolean {
+    return (
+      error instanceof Stripe.errors.StripeInvalidRequestError &&
+      error.code === 'resource_missing' &&
+      error.param === 'customer'
+    );
+  }
+
   // Cancel a payment intent (e.g. when its transaction expires) so the
   // buyer can no longer pay for an order that no longer exists
   async cancelPaymentIntent(

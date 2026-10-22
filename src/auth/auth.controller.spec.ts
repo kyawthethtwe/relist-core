@@ -10,6 +10,7 @@ import {
 import { UsersService } from '../users/users.service';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
+import { IS_PUBLIC_KEY } from './decorators/public.decorator';
 import { LoginDto } from './dto/login.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
 import { RegisterDto } from './dto/register.dto';
@@ -137,12 +138,14 @@ describe('AuthController', () => {
     );
 
     expect(authService.login).toHaveBeenCalledWith(user);
+    // Both cookies live as long as the session; the access JWT inside
+    // expires on its own after 15 minutes
     expect(res.cookie.mock.calls).toEqual(
       expect.arrayContaining([
         [
           'access_token',
           'access-token',
-          expect.objectContaining({ httpOnly: true, maxAge: 900000 }),
+          expect.objectContaining({ httpOnly: true, maxAge: 604800000 }),
         ],
         [
           'refresh_token',
@@ -219,7 +222,7 @@ describe('AuthController', () => {
     expect(res.cookie).toHaveBeenCalledWith(
       'access_token',
       'new-access',
-      expect.objectContaining({ httpOnly: true, maxAge: 900000 }),
+      expect.objectContaining({ httpOnly: true, maxAge: 604800000 }),
     );
     expect(result).toEqual({ message: 'Token refreshed' });
   });
@@ -249,18 +252,24 @@ describe('AuthController', () => {
     ).rejects.toThrow(new UnauthorizedException('Refresh token is required'));
   });
 
-  it('logout clears auth cookies and delegates to service', async () => {
-    const user = makeUser();
-    const req = { user } as Request & { user: User };
+  // The frontend calls logout after the access token may have expired, so it
+  // must never sit behind the global JWT guard
+  it('logout is public', () => {
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const { logout } = AuthController.prototype;
+    expect(Reflect.getMetadata(IS_PUBLIC_KEY, logout)).toBe(true);
+  });
+
+  it('logout clears auth cookies and ends the session named by the refresh cookie', async () => {
+    const req = {
+      headers: { cookie: 'access_token=expired; refresh_token=from_cookie' },
+    } as Request;
     const res = makeResponse();
     authService.logout.mockResolvedValue({
       message: 'Successfully logged out',
     });
 
-    const result = await controller.logout(
-      req as never,
-      res as unknown as Response,
-    );
+    const result = await controller.logout(req, {}, res as unknown as Response);
 
     expect(res.clearCookie).toHaveBeenCalledWith(
       'access_token',
@@ -270,8 +279,31 @@ describe('AuthController', () => {
       'refresh_token',
       expect.objectContaining({ maxAge: 0, httpOnly: true }),
     );
-    expect(authService.logout).toHaveBeenCalledWith(user.id);
+    expect(authService.logout).toHaveBeenCalledWith('from_cookie');
     expect(result).toEqual({ message: 'Successfully logged out' });
+  });
+
+  it('logout prefers a refresh token posted in the body', async () => {
+    const req = { headers: { cookie: 'refresh_token=from_cookie' } } as Request;
+    const res = makeResponse();
+
+    await controller.logout(
+      req,
+      { refresh_token: 'from_body' },
+      res as unknown as Response,
+    );
+
+    expect(authService.logout).toHaveBeenCalledWith('from_body');
+  });
+
+  it('logout still clears cookies when no refresh token is presented', async () => {
+    const req = { headers: {} } as Request;
+    const res = makeResponse();
+
+    await controller.logout(req, {}, res as unknown as Response);
+
+    expect(res.clearCookie).toHaveBeenCalledTimes(2);
+    expect(authService.logout).toHaveBeenCalledWith(null);
   });
 
   it('getProfile returns current user profile from UsersService', async () => {
