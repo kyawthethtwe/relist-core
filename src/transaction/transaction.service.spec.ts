@@ -797,13 +797,75 @@ describe('TransactionService', () => {
       expect(userRepository.update).toHaveBeenCalledWith(buyer.id, {
         stripeCustomerId: 'cus_new',
       });
-      expect(transactionRepository.update).toHaveBeenCalledWith(tx.id, {
-        paymentIntentId: 'pi_123',
-      });
+      expect(transactionRepository.update).toHaveBeenCalledWith(
+        { id: tx.id, paymentStatus: PaymentStatus.PENDING },
+        { paymentIntentId: 'pi_123' },
+      );
       expect(result).toEqual({
         clientSecret: 'secret_123',
         transactionId: tx.id,
       });
+    });
+
+    // The order was read as pending, but an earlier intent's payment was
+    // confirmed while Stripe created this one
+    it('never replaces the intent of an order paid in the meantime', async () => {
+      const buyer = makeUser({
+        id: 'buyer-1',
+        stripeCustomerId: 'cus_existing',
+      });
+      const tx = makeTransaction({
+        id: 'txn-1',
+        buyerId: buyer.id,
+        buyer,
+        paymentIntentId: 'pi_paid',
+        paymentStatus: PaymentStatus.PENDING,
+      });
+      jest.spyOn(service, 'findOneEntity').mockResolvedValue(tx);
+      stripeService.createPaymentIntent.mockResolvedValue({
+        id: 'pi_late',
+        client_secret: 'secret_late',
+      });
+      transactionRepository.update?.mockResolvedValue(toUpdateResult(0));
+      stripeService.cancelPaymentIntent.mockResolvedValue({});
+
+      await expect(
+        service.createPaymentIntent(paymentIntentDto, buyer.id),
+      ).rejects.toThrow(
+        new BadRequestException('Transaction is no longer pending'),
+      );
+      expect(transactionRepository.update).toHaveBeenCalledWith(
+        { id: tx.id, paymentStatus: PaymentStatus.PENDING },
+        { paymentIntentId: 'pi_late' },
+      );
+      expect(stripeService.cancelPaymentIntent).toHaveBeenCalledWith('pi_late');
+    });
+
+    it('still reports the paid order when the unused intent cannot be cancelled', async () => {
+      const buyer = makeUser({
+        id: 'buyer-1',
+        stripeCustomerId: 'cus_existing',
+      });
+      const tx = makeTransaction({
+        buyerId: buyer.id,
+        buyer,
+        paymentStatus: PaymentStatus.PENDING,
+      });
+      jest.spyOn(service, 'findOneEntity').mockResolvedValue(tx);
+      stripeService.createPaymentIntent.mockResolvedValue({
+        id: 'pi_late',
+        client_secret: 'secret_late',
+      });
+      transactionRepository.update?.mockResolvedValue(toUpdateResult(0));
+      stripeService.cancelPaymentIntent.mockRejectedValue(
+        new Error('stripe down'),
+      );
+
+      await expect(
+        service.createPaymentIntent(paymentIntentDto, buyer.id),
+      ).rejects.toThrow(
+        new BadRequestException('Transaction is no longer pending'),
+      );
     });
 
     it('keeps the saved customer when Stripe fails for another reason', async () => {
@@ -886,7 +948,11 @@ describe('TransactionService', () => {
       expect(queryRunner.manager.update).toHaveBeenNthCalledWith(
         1,
         Transaction,
-        { id: tx.id, paymentStatus: PaymentStatus.PENDING },
+        {
+          id: tx.id,
+          paymentStatus: PaymentStatus.PENDING,
+          paymentIntentId: 'pi_123',
+        },
         expect.objectContaining({
           paymentStatus: PaymentStatus.PAID,
         }),
@@ -924,6 +990,39 @@ describe('TransactionService', () => {
         ),
       );
     });
+
+    // findOne read pi_123, then a new payment-intent request stored pi_new
+    // before this update ran. The guard on the intent id refuses the update,
+    // so the order is never PAID under an intent that did not pay; the
+    // webhook for pi_123 then sees a superseded intent and refunds it.
+    it('does not mark the order paid when a newer intent replaced this one', async () => {
+      const tx = makeTransaction({
+        id: 'txn-1',
+        buyerId: 'buyer-1',
+        paymentIntentId: 'pi_123',
+        paymentStatus: PaymentStatus.PENDING,
+      });
+      jest.spyOn(service, 'findOne').mockResolvedValue(tx);
+      stripeService.retrievePaymentIntent.mockResolvedValue({
+        id: 'pi_123',
+        status: 'succeeded',
+        amount: 24000,
+        latest_charge: 'ch_123',
+      });
+      queryRunner.manager.update.mockResolvedValueOnce(toUpdateResult(0));
+
+      await expect(
+        service.confirmPayment(tx.id, 'pi_123', tx.buyerId),
+      ).rejects.toThrow(BadRequestException);
+      expect(queryRunner.manager.update).toHaveBeenCalledTimes(1);
+      expect(queryRunner.manager.update).toHaveBeenCalledWith(
+        Transaction,
+        expect.objectContaining({ paymentIntentId: 'pi_123' }),
+        expect.anything(),
+      );
+      expect(queryRunner.commitTransaction).not.toHaveBeenCalled();
+      expect(queryRunner.rollbackTransaction).toHaveBeenCalled();
+    });
   });
 
   describe('confirmPaymentFromWebhook', () => {
@@ -957,7 +1056,11 @@ describe('TransactionService', () => {
       expect(queryRunner.manager.update).toHaveBeenNthCalledWith(
         1,
         Transaction,
-        { id: 'txn-1', paymentStatus: PaymentStatus.PENDING },
+        {
+          id: 'txn-1',
+          paymentStatus: PaymentStatus.PENDING,
+          paymentIntentId: 'pi_123',
+        },
         expect.objectContaining({
           paymentStatus: PaymentStatus.PAID,
         }),

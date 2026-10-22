@@ -135,6 +135,8 @@ describe('ProductsService', () => {
     findByEntity: jest.Mock;
     findByEntities: jest.Mock;
     removeByEntity: jest.Mock;
+    remove: jest.Mock;
+    update: jest.Mock;
   };
   let categoryService: { findOne: jest.Mock };
 
@@ -180,6 +182,8 @@ describe('ProductsService', () => {
       findByEntity: jest.fn(),
       findByEntities: jest.fn().mockResolvedValue(new Map()),
       removeByEntity: jest.fn(),
+      remove: jest.fn(),
+      update: jest.fn(),
     };
 
     categoryService = {
@@ -524,6 +528,150 @@ describe('ProductsService', () => {
         existing.categoryId,
       );
       expect(result.title).toBe('Updated');
+    });
+
+    describe('photos', () => {
+      const files = [{ originalname: 'new.jpg' }] as Express.Multer.File[];
+      const mainImage = makeImage({ id: 'img-1', isMain: true, order: 0 });
+      const secondImage = makeImage({ id: 'img-2', isMain: false, order: 1 });
+
+      beforeEach(() => {
+        jest
+          .spyOn(service, 'findOne')
+          .mockResolvedValue(
+            makeProduct({ id: 'product-1', sellerId: 'seller-1' }),
+          );
+        productRepository.update?.mockResolvedValue({ affected: 1 });
+      });
+
+      it('adds uploaded photos without deleting the existing ones', async () => {
+        imageService.findByEntity.mockResolvedValue([mainImage, secondImage]);
+        imageService.addMultipleImages.mockResolvedValue([
+          makeImage({ id: 'img-3', isMain: false, order: 2 }),
+        ]);
+
+        await service.update(
+          'product-1',
+          { title: 'Updated' },
+          'seller-1',
+          false,
+          files,
+        );
+
+        expect(imageService.addMultipleImages).toHaveBeenCalledWith(files, {
+          type: ImageType.PRODUCT,
+          entityId: 'product-1',
+          entityType: 'product',
+        });
+        expect(imageService.remove).not.toHaveBeenCalled();
+        expect(productRepository.update).toHaveBeenCalledWith('product-1', {
+          title: 'Updated',
+        });
+      });
+
+      it('deletes only the removed photos and promotes a new main one', async () => {
+        imageService.findByEntity
+          .mockResolvedValueOnce([mainImage, secondImage])
+          .mockResolvedValueOnce([secondImage]);
+
+        await service.update(
+          'product-1',
+          { title: 'Updated', removeImageIds: ['img-1'] },
+          'seller-1',
+        );
+
+        expect(imageService.remove).toHaveBeenCalledTimes(1);
+        expect(imageService.remove).toHaveBeenCalledWith('img-1');
+        expect(imageService.update).toHaveBeenCalledWith('img-2', {
+          isMain: true,
+        });
+        // removeImageIds is not a product column
+        expect(productRepository.update).toHaveBeenCalledWith('product-1', {
+          title: 'Updated',
+        });
+      });
+
+      it('uploads new photos before deleting removed ones', async () => {
+        const calls: string[] = [];
+        imageService.findByEntity
+          .mockResolvedValueOnce([mainImage, secondImage])
+          .mockResolvedValueOnce([
+            secondImage,
+            makeImage({ id: 'img-3', isMain: false, order: 2 }),
+          ]);
+        imageService.addMultipleImages.mockImplementation(() => {
+          calls.push('add');
+          return Promise.resolve([]);
+        });
+        imageService.remove.mockImplementation(() => {
+          calls.push('remove');
+          return Promise.resolve();
+        });
+
+        await service.update(
+          'product-1',
+          { removeImageIds: ['img-1'] },
+          'seller-1',
+          false,
+          files,
+        );
+
+        expect(calls).toEqual(['add', 'remove']);
+      });
+
+      it('keeps every existing photo when the upload fails', async () => {
+        imageService.findByEntity.mockResolvedValue([mainImage, secondImage]);
+        imageService.addMultipleImages.mockRejectedValue(
+          new Error('upload failed'),
+        );
+
+        await expect(
+          service.update(
+            'product-1',
+            { removeImageIds: ['img-1'] },
+            'seller-1',
+            false,
+            files,
+          ),
+        ).rejects.toThrow(
+          new BadRequestException('Failed to update product images'),
+        );
+        expect(imageService.remove).not.toHaveBeenCalled();
+        expect(productRepository.update).not.toHaveBeenCalled();
+      });
+
+      it("refuses to remove a photo from another seller's listing", async () => {
+        imageService.findByEntity.mockResolvedValue([mainImage, secondImage]);
+
+        await expect(
+          service.update(
+            'product-1',
+            { removeImageIds: ['someone-elses-image'] },
+            'seller-1',
+            false,
+            files,
+          ),
+        ).rejects.toThrow(BadRequestException);
+        expect(imageService.addMultipleImages).not.toHaveBeenCalled();
+        expect(imageService.remove).not.toHaveBeenCalled();
+      });
+
+      it('skips the column update when only photos changed', async () => {
+        imageService.findByEntity
+          .mockResolvedValueOnce([mainImage, secondImage])
+          .mockResolvedValueOnce([mainImage]);
+
+        await service.update(
+          'product-1',
+          { removeImageIds: ['img-2'] },
+          'seller-1',
+        );
+
+        expect(imageService.remove).toHaveBeenCalledWith('img-2');
+        // The main photo survived, so nothing is promoted
+        expect(imageService.update).not.toHaveBeenCalled();
+        expect(productRepository.update).not.toHaveBeenCalled();
+      });
     });
   });
 

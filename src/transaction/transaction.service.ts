@@ -2,6 +2,7 @@
 import {
   BadRequestException,
   ForbiddenException,
+  HttpException,
   Injectable,
   NotFoundException,
   Logger,
@@ -952,16 +953,40 @@ export class TransactionService {
         },
       );
 
-      //update transaction with payment intent id
-      await this.transactionRepository.update(transaction.id, {
-        paymentIntentId: paymentIntent.id,
-      });
+      // Record the intent only while the order is still unpaid. The status
+      // check above ran before the Stripe calls, and a payment for an earlier
+      // intent can be confirmed in the meantime. Overwriting that paid
+      // intent's id would make its webhook look orphaned: it would be
+      // refunded while the order stayed PAID.
+      const saved = await this.transactionRepository.update(
+        { id: transaction.id, paymentStatus: PaymentStatus.PENDING },
+        { paymentIntentId: paymentIntent.id },
+      );
+      if (!saved.affected) {
+        // Nobody received this intent's client secret, but cancel it so it
+        // can never be confirmed
+        await this.stripeService
+          .cancelPaymentIntent(paymentIntent.id)
+          .catch((cancelError: unknown) => {
+            this.logger.warn(
+              `Could not cancel unused payment intent ${paymentIntent.id}: ${
+                cancelError instanceof Error
+                  ? cancelError.message
+                  : 'unknown error'
+              }`,
+            );
+          });
+        throw new BadRequestException('Transaction is no longer pending');
+      }
 
       return {
         clientSecret: paymentIntent.client_secret,
         transactionId: transaction.id,
       };
     } catch (error: unknown) {
+      if (error instanceof HttpException) {
+        throw error;
+      }
       throw new BadRequestException(
         `Payment intent creation failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
       );
@@ -1146,10 +1171,17 @@ export class TransactionService {
 
     try {
       // Atomically transition from pending -> paid.
-      // If this affects 0 rows, another flow (e.g. expiration) already changed it.
+      // If this affects 0 rows, another flow (e.g. expiration) already changed
+      // it, or a newer payment intent replaced this one after it was read.
+      // Matching the intent keeps the stored id equal to the one that paid,
+      // so its webhook is recognised as already applied.
       const updateResult = await queryRunner.manager.update(
         Transaction,
-        { id: transaction.id, paymentStatus: PaymentStatus.PENDING },
+        {
+          id: transaction.id,
+          paymentStatus: PaymentStatus.PENDING,
+          paymentIntentId,
+        },
         {
           paymentStatus: PaymentStatus.PAID,
           paymentMetadata: JSON.stringify({

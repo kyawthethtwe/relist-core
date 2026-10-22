@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ValidationPipe } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { User } from '../users/entities/user/user.entity';
 import { CreateProductDto } from './dto/create-product.dto';
@@ -308,5 +308,35 @@ describe('ProductsController', () => {
       'product-1',
       'seller-1',
     );
+  });
+});
+
+describe('UpdateProductDto', () => {
+  // Same options as the global pipe in main.ts
+  const pipe = new ValidationPipe({ whitelist: true, transform: true });
+  const validate = (body: Record<string, unknown>) =>
+    pipe.transform(body, {
+      type: 'body',
+      metatype: UpdateProductDto,
+    }) as Promise<UpdateProductDto>;
+  const imageId = '6f1c2a54-1f0e-4a8e-9c1b-2d4a6b8c0e11';
+
+  it('reads a single multipart removeImageIds value as a list', async () => {
+    await expect(validate({ removeImageIds: imageId })).resolves.toMatchObject({
+      removeImageIds: [imageId],
+    });
+  });
+
+  it('keeps repeated removeImageIds values', async () => {
+    const other = '0b9e3f2a-7c4d-4e1f-8a2b-3c5d7e9f1a2b';
+    await expect(
+      validate({ removeImageIds: [imageId, other] }),
+    ).resolves.toMatchObject({ removeImageIds: [imageId, other] });
+  });
+
+  it('rejects removeImageIds that are not image ids', async () => {
+    await expect(
+      validate({ removeImageIds: 'not-an-id' }),
+    ).rejects.toBeInstanceOf(BadRequestException);
   });
 });
