@@ -6,8 +6,11 @@ import { PassportModule } from '@nestjs/passport';
 import { UsersModule } from 'src/users/users.module';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
+import { EmailVerificationController } from './email-verification.controller';
+import { EmailVerificationService } from './email-verification.service';
 import { JwtStrategy } from './strategies/jwt.strategy';
 import { LocalStrategy } from './strategies/local.strategy';
+import { resolveTokenLifetimes, toJwtExpiresIn } from './token-lifetimes';
 import { EmailModule } from 'src/email/email.module';
 @Module({
   imports: [
@@ -23,13 +26,20 @@ import { EmailModule } from 'src/email/email.module';
       useFactory: (config: ConfigService) => ({
         secret: config.get('JWT_SECRET'),
         signOptions: {
-          expiresIn: config.get('JWT_EXPIRES_IN', '15m'),
+          expiresIn: toJwtExpiresIn(
+            resolveTokenLifetimes(config).accessTokenMs,
+          ),
         },
       }),
       inject: [ConfigService],
     }),
   ],
-  controllers: [AuthController],
-  providers: [AuthService, LocalStrategy, JwtStrategy],
+  controllers: [AuthController, EmailVerificationController],
+  providers: [
+    AuthService,
+    EmailVerificationService,
+    LocalStrategy,
+    JwtStrategy,
+  ],
 })
 export class AuthModule {}

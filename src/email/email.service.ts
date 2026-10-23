@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { CreateEmailOptions, Resend } from 'resend';
+import { escapeHtml } from '../common/utils/escape-html';
 import { SendEmailDto } from './dto/send-email.dto';
 import { ContactEmailDto } from './dto/contact-email.dto';
 
@@ -54,10 +55,10 @@ export class EmailService {
     }
     // User-supplied values must be escaped: these emails are sent from our
     // domain, so injected HTML would make convincing phishing content
-    const safeName = this.escapeHtml(contactEmailDto.name);
-    const safeEmail = this.escapeHtml(contactEmailDto.email);
-    const safeSubject = this.escapeHtml(contactEmailDto.subject);
-    const safeMessage = this.escapeHtml(contactEmailDto.message).replace(
+    const safeName = escapeHtml(contactEmailDto.name);
+    const safeEmail = escapeHtml(contactEmailDto.email);
+    const safeSubject = escapeHtml(contactEmailDto.subject);
+    const safeMessage = escapeHtml(contactEmailDto.message).replace(
       /\n/g,
       '<br>',
     );
@@ -116,15 +117,6 @@ export class EmailService {
       );
       throw new InternalServerErrorException('Failed to send email');
     }
-  }
-
-  private escapeHtml(value: string): string {
-    return value
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
   }
 
   async verifyCaptchaToken(

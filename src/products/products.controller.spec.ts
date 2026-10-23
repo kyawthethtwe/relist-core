@@ -1,6 +1,6 @@
 import { BadRequestException, ValidationPipe } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
-import { User } from '../users/entities/user/user.entity';
+import { User, UserRole } from '../users/entities/user/user.entity';
 import { CreateProductDto } from './dto/create-product.dto';
 import { ProductQueryDto } from './dto/product-query.dto';
 import { ProductSearchDto } from './dto/product-search.dto';
@@ -58,9 +58,12 @@ describe('ProductsController', () => {
     advancedSearch: jest.Mock;
     getFeaturedProducts: jest.Mock;
     getSellerProducts: jest.Mock;
+    getMyProducts: jest.Mock;
     findOne: jest.Mock;
     update: jest.Mock;
     markAsSold: jest.Mock;
+    addFavorite: jest.Mock;
+    removeFavorite: jest.Mock;
     toggleFavorite: jest.Mock;
     getUserFavorites: jest.Mock;
     getFavoriteCount: jest.Mock;
@@ -76,9 +79,12 @@ describe('ProductsController', () => {
       advancedSearch: jest.fn(),
       getFeaturedProducts: jest.fn(),
       getSellerProducts: jest.fn(),
+      getMyProducts: jest.fn(),
       findOne: jest.fn(),
       update: jest.fn(),
       markAsSold: jest.fn(),
+      addFavorite: jest.fn(),
+      removeFavorite: jest.fn(),
       toggleFavorite: jest.fn(),
       getUserFavorites: jest.fn(),
       getFavoriteCount: jest.fn(),
@@ -136,6 +142,7 @@ describe('ProductsController', () => {
 
     expect(productsService.findAll).toHaveBeenCalledWith({
       ...queryDto,
+      status: ProductStatus.ACTIVE,
       userId: 'user-1',
     });
   });
@@ -151,7 +158,26 @@ describe('ProductsController', () => {
 
     expect(productsService.findAll).toHaveBeenCalledWith({
       ...queryDto,
+      status: ProductStatus.ACTIVE,
     });
+  });
+
+  // ?status=hidden used to list every seller's hidden listings
+  it.each([
+    ProductStatus.HIDDEN,
+    ProductStatus.PENDING_REVIEW,
+    ProductStatus.EXPIRED,
+    ProductStatus.SOLD,
+  ])('findAll lists active products even when asked for %s', async (status) => {
+    const queryDto = { page: 1, limit: 20, status } as ProductQueryDto;
+
+    await controller.findAll(queryDto, {
+      user: { id: 'user-1' } as User,
+    } as never);
+
+    expect(productsService.findAll).toHaveBeenCalledWith(
+      expect.objectContaining({ status: ProductStatus.ACTIVE }),
+    );
   });
 
   it('search delegates to advancedSearch', async () => {
@@ -172,15 +198,29 @@ describe('ProductsController', () => {
     expect(productsService.getFeaturedProducts).toHaveBeenCalledWith(10);
   });
 
-  it('getMyProducts delegates with current user id', async () => {
+  // limit=0 used to return every product, and -1 or NaN failed with a 500
+  it.each([
+    ['0', 1],
+    ['-1', 1],
+    ['51', 50],
+    ['1000', 50],
+    ['abc', 10],
+    ['', 10],
+  ])('getFeatured clamps limit=%p to %p', async (limit, expected) => {
+    await controller.getFeatured(limit);
+    expect(productsService.getFeaturedProducts).toHaveBeenCalledWith(expected);
+  });
+
+  it("getMyProducts lists the current user's own products", async () => {
     const req = { user: { id: 'seller-1' } as User };
 
     await controller.getMyProducts(req as never);
-    expect(productsService.getSellerProducts).toHaveBeenCalledWith('seller-1');
+    expect(productsService.getMyProducts).toHaveBeenCalledWith('seller-1');
+    expect(productsService.getSellerProducts).not.toHaveBeenCalled();
   });
 
   it('getProductStatistics aggregates totals by product status and metrics', async () => {
-    productsService.getSellerProducts.mockResolvedValue([
+    productsService.getMyProducts.mockResolvedValue([
       makeProduct({
         id: 'p1',
         status: ProductStatus.ACTIVE,
@@ -213,9 +253,19 @@ describe('ProductsController', () => {
     expect(productsService.getSellerProducts).toHaveBeenCalledWith('seller-1');
   });
 
-  it('findOne delegates by product id', async () => {
-    await controller.findOne('product-1');
-    expect(productsService.findOne).toHaveBeenCalledWith('product-1');
+  it('findOne passes the signed-in user so the service can check visibility', async () => {
+    const user = { id: 'user-1', role: UserRole.USER } as User;
+
+    await controller.findOne('product-1', { user } as never);
+    expect(productsService.findOne).toHaveBeenCalledWith('product-1', user);
+  });
+
+  it('findOne works for anonymous requests', async () => {
+    await controller.findOne('product-1', {} as never);
+    expect(productsService.findOne).toHaveBeenCalledWith(
+      'product-1',
+      undefined,
+    );
   });
 
   it('update delegates with seller context and isAdmin false', async () => {
@@ -241,6 +291,34 @@ describe('ProductsController', () => {
     expect(productsService.markAsSold).toHaveBeenCalledWith(
       'product-1',
       'seller-1',
+    );
+  });
+
+  it('addFavorite delegates with user id and product id', async () => {
+    const req = { user: { id: 'user-1' } as User };
+    const response = {
+      isFavorited: true,
+      favoriteCount: 3,
+      message: 'Added to favorites',
+    };
+    productsService.addFavorite.mockResolvedValue(response);
+
+    await expect(
+      controller.addFavorite('product-1', req as never),
+    ).resolves.toEqual(response);
+    expect(productsService.addFavorite).toHaveBeenCalledWith(
+      'user-1',
+      'product-1',
+    );
+  });
+
+  it('removeFavorite delegates with user id and product id', async () => {
+    const req = { user: { id: 'user-1' } as User };
+
+    await controller.removeFavorite('product-1', req as never);
+    expect(productsService.removeFavorite).toHaveBeenCalledWith(
+      'user-1',
+      'product-1',
     );
   });
 
@@ -308,6 +386,21 @@ describe('ProductsController', () => {
       'product-1',
       'seller-1',
     );
+  });
+});
+
+describe('ProductQueryDto', () => {
+  // Same options as the global pipe in main.ts
+  const pipe = new ValidationPipe({ whitelist: true, transform: true });
+
+  it('drops a status filter instead of passing it on', async () => {
+    const dto = (await pipe.transform(
+      { status: 'hidden', page: '2' },
+      { type: 'query', metatype: ProductQueryDto },
+    )) as ProductQueryDto;
+
+    expect(dto).not.toHaveProperty('status');
+    expect(dto.page).toBe(2);
   });
 });
 

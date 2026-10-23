@@ -88,6 +88,8 @@ describe('Critical Flows (e2e)', () => {
     getSellerStats: jest.Mock;
     findOne: jest.Mock;
     cancelTransaction: jest.Mock;
+    cancelTransactionItem: jest.Mock;
+    refundTransactionItem: jest.Mock;
     updateTransactionItem: jest.Mock;
     createPaymentIntent: jest.Mock;
     confirmPayment: jest.Mock;
@@ -159,6 +161,22 @@ describe('Critical Flows (e2e)', () => {
             cancellationReason: reason ?? null,
           };
         },
+      ),
+      cancelTransactionItem: jest.fn(
+        (itemId: string, requesterId: string, reason?: string) => ({
+          id: 'txn-1',
+          cancelledItemId: itemId,
+          requesterId,
+          reason: reason ?? null,
+        }),
+      ),
+      refundTransactionItem: jest.fn(
+        (itemId: string, requesterId: string, reason?: string) => ({
+          id: 'txn-1',
+          refundedItemId: itemId,
+          requesterId,
+          reason: reason ?? null,
+        }),
       ),
       updateTransactionItem: jest.fn(
         (itemId: string, requesterId: string, dto: Record<string, unknown>) => {
@@ -427,6 +445,69 @@ describe('Critical Flows (e2e)', () => {
         .expect(400);
     });
 
+    const validItems = [
+      { productId: '3ec5b66d-6c3f-4684-9b62-06f05879ac8e', quantity: 1 },
+    ];
+
+    // A bare @ValidateNested accepted an order with no shipping address
+    it('returns 400 when shippingInfo is missing', async () => {
+      await request(httpServer)
+        .post('/transaction')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({ items: validItems })
+        .expect(400);
+      expect(transactionService.createTransaction).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a blank recipient', { recipientName: '   ' }],
+      ['an empty phone', { phone: '' }],
+      ['an address over 500 characters', { address: 'x'.repeat(501) }],
+      ['notes over 500 characters', { notes: 'x'.repeat(501) }],
+    ])('returns 400 for shipping info with %s', async (_case, override) => {
+      await request(httpServer)
+        .post('/transaction')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({
+          items: validItems,
+          shippingInfo: {
+            recipientName: 'John Doe',
+            phone: '+66123456789',
+            address: 'Bangkok',
+            ...override,
+          },
+        })
+        .expect(400);
+      expect(transactionService.createTransaction).not.toHaveBeenCalled();
+    });
+
+    it('trims shipping fields before storing them', async () => {
+      await request(httpServer)
+        .post('/transaction')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({
+          items: validItems,
+          shippingInfo: {
+            recipientName: '  John Doe ',
+            phone: '+66123456789',
+            address: 'Bangkok',
+          },
+        })
+        .expect(201);
+
+      expect(transactionService.createTransaction).toHaveBeenCalledWith(
+        'buyer-1',
+        expect.objectContaining({
+          shippingInfo: expect.objectContaining({
+            recipientName: 'John Doe',
+          }) as unknown,
+        }),
+      );
+    });
+
     it('injects buyerId into my-purchases query', async () => {
       const response = await request(httpServer)
         .get('/transaction/my-purchases')
@@ -573,6 +654,85 @@ describe('Critical Flows (e2e)', () => {
         status: 'cancelled',
         cancellationReason: 'Changed my mind',
       });
+    });
+
+    it('returns 400 when the cancel reason is too long', async () => {
+      await request(httpServer)
+        .delete('/transaction/txn-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({ reason: 'x'.repeat(501) })
+        .expect(400);
+      expect(transactionService.cancelTransaction).not.toHaveBeenCalled();
+    });
+
+    it('cancels a transaction without a body', async () => {
+      await request(httpServer)
+        .delete('/transaction/txn-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .expect(200);
+
+      expect(transactionService.cancelTransaction).toHaveBeenCalledWith(
+        'txn-1',
+        'buyer-1',
+        undefined,
+      );
+    });
+
+    it('cancels one item for the buyer', async () => {
+      const response = await request(httpServer)
+        .delete('/transaction/item/item-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({ reason: 'Too slow' })
+        .expect(200);
+
+      expect(transactionService.cancelTransactionItem).toHaveBeenCalledWith(
+        'item-1',
+        'buyer-1',
+        'Too slow',
+      );
+      // Not routed to the whole-order cancel
+      expect(transactionService.cancelTransaction).not.toHaveBeenCalled();
+      expect(response.body).toEqual(
+        expect.objectContaining({ cancelledItemId: 'item-1' }),
+      );
+    });
+
+    it('returns 400 when the item cancel reason is too long', async () => {
+      await request(httpServer)
+        .delete('/transaction/item/item-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({ reason: 'x'.repeat(501) })
+        .expect(400);
+      expect(transactionService.cancelTransactionItem).not.toHaveBeenCalled();
+    });
+
+    it('refunds one item', async () => {
+      await request(httpServer)
+        .post('/transaction/item/item-1/refund')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'admin-1')
+        .set('x-user-role', UserRole.ADMIN)
+        .send({ reason: 'Damaged' })
+        .expect(201);
+
+      expect(transactionService.refundTransactionItem).toHaveBeenCalledWith(
+        'item-1',
+        'admin-1',
+        'Damaged',
+      );
+    });
+
+    it('returns 400 when a tracking number is too long', async () => {
+      await request(httpServer)
+        .patch('/transaction/item/item-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'seller-1')
+        .send({ status: 'shipped', trackingNumber: 'T'.repeat(101) })
+        .expect(400);
     });
 
     it('returns 400 when transaction item update payload is invalid', async () => {

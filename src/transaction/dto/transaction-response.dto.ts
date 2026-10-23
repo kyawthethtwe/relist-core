@@ -49,6 +49,21 @@ export class TransactionItemResponseDto {
 
   @ApiProperty()
   deliveredAt?: Date;
+
+  @ApiProperty({
+    description:
+      'When money was returned for this item (item refund or whole-order ' +
+      'refund). An unshipped item is also cancelled; a shipped or delivered ' +
+      'one keeps its status.',
+    nullable: true,
+  })
+  refundedAt: Date | null;
+
+  @ApiProperty({
+    description: 'Amount returned for this item',
+    nullable: true,
+  })
+  refundAmount: number | null;
 }
 
 export class TransactionResponseDto {
@@ -66,6 +81,27 @@ export class TransactionResponseDto {
 
   @ApiProperty()
   totalCommission: number;
+
+  @ApiProperty({
+    description:
+      'Money returned to the buyer so far (item refunds, whole-order ' +
+      'refund, refunds made in Stripe)',
+  })
+  refundedAmount: number;
+
+  @ApiProperty({
+    description: 'When the payment was confirmed',
+    nullable: true,
+  })
+  paidAt: Date | null;
+
+  @ApiProperty({
+    description:
+      'Unshipped items are cancelled and refunded after this; null for ' +
+      'orders paid before the ship-by rule existed',
+    nullable: true,
+  })
+  shipByDeadline: Date | null;
 
   @ApiProperty({ enum: PaymentStatus })
   paymentStatus: PaymentStatus;
@@ -87,13 +123,23 @@ export class TransactionResponseDto {
     cancelled: number;
   };
 
-  @ApiProperty()
+  @ApiProperty({
+    description: 'Omitted for a seller viewing an order they did not buy',
+  })
   paymentIntentId?: string;
 
-  @ApiProperty()
+  @ApiProperty({
+    description:
+      'Omitted for a seller viewing an order they did not buy unless the ' +
+      'order is paid',
+  })
   shippingInstructions: any;
 
-  @ApiProperty({ type: [TransactionItemResponseDto] })
+  @ApiProperty({
+    type: [TransactionItemResponseDto],
+    description:
+      'A seller viewing an order they did not buy gets only their own items, and the totals are computed from those items',
+  })
   items: TransactionItemResponseDto[];
 
   @ApiProperty()

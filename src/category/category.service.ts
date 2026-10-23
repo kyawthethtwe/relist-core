@@ -1,8 +1,13 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { ImageType } from '../images/entities/image.entity';
 import { ImagesService } from '../images/images.service';
+import { Product } from '../products/entities/product.entity';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 import { Category } from './entities/category.entity';
@@ -12,6 +17,9 @@ export class CategoryService {
   constructor(
     @InjectRepository(Category)
     private categoryRepository: Repository<Category>,
+    // Read-only: deleting a category has to know whether listings use it
+    @InjectRepository(Product)
+    private readonly productRepository: Repository<Product>,
     private readonly imagesService: ImagesService,
   ) {}
 
@@ -65,14 +73,15 @@ export class CategoryService {
     }));
   }
 
-  // find a category by ID
+  // find a category by ID or slug. Its products are not loaded: that was
+  // every listing in the category, hidden ones included, on a public route
+  // and on every product create.
   async findOne(id: number | string): Promise<Category> {
     const lookupValue = id.toString();
     const category = await this.categoryRepository.findOne({
       where: this.isUuid(lookupValue)
         ? { id: lookupValue }
         : { slug: lookupValue },
-      relations: ['products'],
     });
 
     if (!category) {
@@ -110,9 +119,12 @@ export class CategoryService {
   async remove(id: number | string): Promise<string> {
     const category = await this.findOne(id);
 
-    //  check if category has products
-    if (category.products && category.products.length > 0) {
-      throw new NotFoundException(
+    // Listings reference the category, so it can't go while any remain
+    const productCount = await this.productRepository.count({
+      where: { categoryId: category.id },
+    });
+    if (productCount > 0) {
+      throw new ConflictException(
         `Cannot delete category with ID "${id}" because it has associated products`,
       );
     }

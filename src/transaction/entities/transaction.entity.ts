@@ -2,6 +2,7 @@ import {
   Column,
   CreateDateColumn,
   Entity,
+  Index,
   ManyToOne,
   OneToMany,
   PrimaryGeneratedColumn,
@@ -37,6 +38,8 @@ export interface FulfillmentSummary {
   cancelled: number;
 }
 @Entity()
+@Index(['buyerId', 'paymentStatus']) // Buyer's order history, by status
+@Index(['paymentStatus', 'expiresAt']) // Expiry sweep of pending checkouts
 export class Transaction {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -68,6 +71,26 @@ export class Transaction {
     default: PaymentStatus.PENDING,
   })
   paymentStatus: PaymentStatus;
+
+  // Running total of money returned to the buyer: item refunds, the
+  // whole-order refund, and refunds made in the Stripe dashboard. Refund
+  // flows commit it before calling Stripe, so a charge.refunded webhook for
+  // the app's own refund finds it already counted.
+  @Column('numeric', {
+    default: 0,
+    transformer: new ColumnNumericTransformer(),
+  })
+  refundedAmount: number;
+
+  // When the payment was confirmed
+  @Column({ type: 'timestamp', nullable: true })
+  paidAt: Date | null;
+
+  // Unshipped items are cancelled and refunded after this (paidAt +
+  // SHIP_BY_DAYS, stamped at payment). Null on orders paid before the rule
+  // existed, which the ship-by cron therefore never touches.
+  @Column({ type: 'timestamp', nullable: true })
+  shipByDeadline: Date | null;
 
   // Response-only fields, derived from items by TransactionService — not
   // persisted (no column decorators)

@@ -3,6 +3,7 @@ import {
   BeforeUpdate,
   Column,
   Entity,
+  Index,
   ManyToOne,
   PrimaryGeneratedColumn,
 } from 'typeorm';
@@ -23,6 +24,10 @@ export enum ItemStatus {
 }
 
 @Entity()
+@Index(['transactionId']) // Loading an order's items
+@Index(['productId', 'status']) // Open orders for a listing
+@Index(['sellerId', 'status']) // Seller's orders, by fulfillment status
+@Index(['status', 'shippedAt']) // Auto-delivery sweep of shipped items
 export class TransactionItem {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -86,6 +91,20 @@ export class TransactionItem {
 
   @Column({ type: 'timestamp', nullable: true })
   deliveredAt: Date;
+
+  // Money returned to the buyer for this line, by an item refund or a
+  // whole-order refund. An unshipped line is cancelled as well; a shipped or
+  // delivered one keeps its status, because the goods already left the
+  // seller. refundedAt is the marker: refundAmount reads as NaN when null
+  // (ColumnNumericTransformer parses null too).
+  @Column({ type: 'timestamp', nullable: true })
+  refundedAt: Date | null;
+
+  @Column('numeric', {
+    nullable: true,
+    transformer: new ColumnNumericTransformer(),
+  })
+  refundAmount: number | null;
 
   @BeforeInsert()
   @BeforeUpdate()

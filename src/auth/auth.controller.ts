@@ -30,6 +30,7 @@ import { RegisterDto } from './dto/register.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { LocalAuthGuard } from './guards/local-auth.guard';
+import { resolveTokenLifetimes, TokenLifetimes } from './token-lifetimes';
 
 interface RequestWithUser extends Request {
   user: User;
@@ -38,11 +39,17 @@ interface RequestWithUser extends Request {
 @ApiTags('Authentication')
 @Controller('auth')
 export class AuthController {
+  // Same parser and defaults as AuthService, so each cookie lives exactly as
+  // long as the refresh token it travels with
+  private readonly tokenLifetimes: TokenLifetimes;
+
   constructor(
     private authService: AuthService,
     private configService: ConfigService,
     private usersService: UsersService,
-  ) {}
+  ) {
+    this.tokenLifetimes = resolveTokenLifetimes(this.configService);
+  }
 
   // The per-email lockout in AuthService caps guesses against one account;
   // this caps how fast one source can work through many accounts.
@@ -196,19 +203,19 @@ export class AuthController {
     // (revibe-app/src/proxy.ts) reads the role claim from this cookie, and a
     // cookie that vanished with its token would bounce an admin who had
     // merely been idle.
-    const maxAge = this.getDurationMs(
-      this.configService.get<string>('REFRESH_TOKEN_EXPIRES_IN'),
-      7 * 24 * 60 * 60 * 1000,
+    res.cookie(
+      'access_token',
+      token,
+      this.getCookieOptions(this.tokenLifetimes.refreshTokenMs),
     );
-    res.cookie('access_token', token, this.getCookieOptions(maxAge));
   }
 
   private setRefreshTokenCookie(res: Response, token: string): void {
-    const maxAge = this.getDurationMs(
-      this.configService.get<string>('REFRESH_TOKEN_EXPIRES_IN'),
-      7 * 24 * 60 * 60 * 1000,
+    res.cookie(
+      'refresh_token',
+      token,
+      this.getCookieOptions(this.tokenLifetimes.refreshTokenMs),
     );
-    res.cookie('refresh_token', token, this.getCookieOptions(maxAge));
   }
 
   private clearAuthCookies(res: Response): void {
@@ -231,29 +238,6 @@ export class AuthController {
       path: '/',
       maxAge,
     };
-  }
-
-  private getDurationMs(value: string | undefined, fallback: number): number {
-    if (!value) return fallback;
-
-    const directMs = Number(value);
-    if (!Number.isNaN(directMs) && directMs > 0) {
-      return directMs * 1000;
-    }
-
-    const match = /^(\d+)\s*([smhd])$/i.exec(value.trim());
-    if (!match) return fallback;
-
-    const amount = Number(match[1]);
-    const unit = match[2].toLowerCase();
-    const multipliers: Record<string, number> = {
-      s: 1000,
-      m: 60_000,
-      h: 3_600_000,
-      d: 86_400_000,
-    };
-
-    return amount * (multipliers[unit] || 1);
   }
 
   private getCookieFromHeader(req: Request, cookieName: string): string | null {

@@ -1,7 +1,9 @@
 import {
+  Check,
   Column,
   CreateDateColumn,
   Entity,
+  Index,
   OneToMany,
   PrimaryGeneratedColumn,
   UpdateDateColumn,
@@ -28,12 +30,45 @@ export interface UserAddress {
 }
 
 @Entity()
+// Lookups match the trimmed, lowercased address exactly, so a row stored any
+// other way can never sign in (accounts registered before normalization were
+// locked out). The check also makes the unique constraint case-insensitive:
+// two addresses differing only by case can't both pass it.
+@Check('CHK_user_email_normalized', `"email" = lower(btrim("email"))`)
 export class User {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
   @Column({ unique: true })
   email: string;
+
+  // Null until the owner opens the link sent to this address. Nothing is
+  // gated on it yet; the frontend shows a reminder.
+  @Column({ type: 'timestamptz', nullable: true })
+  emailVerifiedAt: Date | null;
+
+  // Token and pending-change columns are select:false like the password, so
+  // joined buyer/seller relations and the admin user list never carry them.
+  // Tokens are stored as SHA-256 hashes: a database leak must not hand out
+  // working links.
+  @Index('IDX_user_email_verification_token', { unique: true })
+  @Column({ type: 'varchar', nullable: true, select: false })
+  emailVerificationTokenHash: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true, select: false })
+  emailVerificationExpiresAt: Date | null;
+
+  // The address an email change is waiting to move to. It stays here, and
+  // the login address stays unchanged, until the link sent to it is opened.
+  @Column({ type: 'varchar', nullable: true, select: false })
+  pendingEmail: string | null;
+
+  @Index('IDX_user_email_change_token', { unique: true })
+  @Column({ type: 'varchar', nullable: true, select: false })
+  emailChangeTokenHash: string | null;
+
+  @Column({ type: 'timestamptz', nullable: true, select: false })
+  emailChangeExpiresAt: Date | null;
 
   @Column({ nullable: true })
   phone: string;

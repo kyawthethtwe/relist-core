@@ -8,6 +8,7 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Put,
   Query,
   Req,
   UploadedFiles,
@@ -84,8 +85,12 @@ export class ProductsController {
     @Query(ValidationPipe) queryDto: ProductQueryDto,
     @Req() req?: AuthenticatedRequest,
   ) {
+    // Public lists only ever show active listings, whatever the query says
+    const options: ProductFilterOptions = {
+      ...queryDto,
+      status: ProductStatus.ACTIVE,
+    };
     // Add userId if user is authenticated to decorate with favorite status
-    const options: ProductFilterOptions = { ...queryDto };
     if (req?.user?.id) {
       options.userId = req.user.id;
     }
@@ -113,22 +118,44 @@ export class ProductsController {
     description: 'Featured products retrieved successfully',
   })
   async getFeatured(@Query('limit') limit?: string) {
-    const limitNum = limit ? parseInt(limit, 10) : 10;
-    return this.productsService.getFeaturedProducts(limitNum);
+    // limit=0 used to mean no limit at all, and negative or non-numeric
+    // values reached the query and failed with a 500
+    const parsed = parseInt(limit ?? '', 10);
+    const take = Number.isNaN(parsed) ? 10 : Math.min(Math.max(parsed, 1), 50);
+    return this.productsService.getFeaturedProducts(take);
   }
 
   // Get current user's products
   @Get('my-products')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('JWT-auth')
-  @ApiOperation({ summary: "Get current user's products" })
+  @ApiOperation({
+    summary: "Get current user's products, in every status",
+  })
   @ApiResponse({
     status: 200,
     description: 'User products retrieved successfully',
   })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   async getMyProducts(@Req() req: AuthenticatedRequest) {
-    return this.productsService.getSellerProducts(req.user.id);
+    return this.productsService.getMyProducts(req.user.id);
+  }
+
+  // The seller's edit page loads its listing here rather than through the
+  // public GET /products/:id, so an expired token is refreshed instead of a
+  // hidden listing coming back as 404
+  @Get('my-products/:id')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: "Get one of the current user's products" })
+  @ApiResponse({ status: 200, description: 'Product in any status' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 404, description: 'Not found or not yours' })
+  async getMyProduct(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.productsService.findOwn(id, req.user);
   }
 
   @Get('statistics')
@@ -142,7 +169,7 @@ export class ProductsController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   async getProductStatistics(@Req() req: AuthenticatedRequest) {
     // This could be enhanced to return seller-specific statistics
-    const productsResult = await this.productsService.getSellerProducts(
+    const productsResult = await this.productsService.getMyProducts(
       req.user.id,
     );
     const products = Array.isArray(productsResult) ? productsResult : [];
@@ -168,7 +195,9 @@ export class ProductsController {
 
   @Public()
   @Get('seller/:sellerId')
-  @ApiOperation({ summary: 'Get products by seller ID' })
+  @ApiOperation({
+    summary: "Get a seller's active, reserved and sold products",
+  })
   @ApiResponse({
     status: 200,
     description: 'Seller products retrieved successfully',
@@ -216,11 +245,22 @@ export class ProductsController {
   @ApiOperation({ summary: 'Get a specific product by ID' })
   @ApiResponse({
     status: 200,
-    description: 'Product retrieved successfully',
+    description:
+      'Product retrieved successfully; isFavorited is set when signed in',
   })
-  @ApiResponse({ status: 404, description: 'Product not found' })
-  async findOne(@Param('id', ParseUUIDPipe) id: string) {
-    return this.productsService.findOne(id);
+  @ApiResponse({
+    status: 404,
+    description:
+      'Product not found, or hidden, pending review or expired and the ' +
+      'requester is neither its seller nor an admin',
+  })
+  async findOne(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() req?: AuthenticatedRequest,
+  ) {
+    // The global OptionalJwtAuthGuard sets req.user on public routes when
+    // the request carries a valid token
+    return this.productsService.findOne(id, req?.user);
   }
 
   @Patch(':id')
@@ -271,10 +311,49 @@ export class ProductsController {
     return this.productsService.markAsSold(id, req.user.id);
   }
 
+  @Put(':id/favorite')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Add a product to favorites (idempotent)' })
+  @ApiResponse({
+    status: 200,
+    description:
+      'Product is in favorites: { isFavorited, favoriteCount, message }',
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 404, description: 'Product not found' })
+  @ApiResponse({ status: 400, description: 'Product not available' })
+  async addFavorite(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.productsService.addFavorite(req.user.id, id);
+  }
+
+  @Delete(':id/favorite')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Remove a product from favorites (idempotent)' })
+  @ApiResponse({
+    status: 200,
+    description:
+      'Product is not in favorites: { isFavorited, favoriteCount, message }',
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 404, description: 'Product not found' })
+  async removeFavorite(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.productsService.removeFavorite(req.user.id, id);
+  }
+
   @Patch(':id/favorite')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('JWT-auth')
-  @ApiOperation({ summary: 'Toggle favorite status for a product' })
+  @ApiOperation({
+    summary: 'Toggle favorite status for a product (prefer PUT / DELETE)',
+  })
   @ApiResponse({
     status: 200,
     description: 'Favorite status toggled successfully',

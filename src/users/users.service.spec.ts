@@ -1,8 +1,12 @@
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
-import { Repository } from 'typeorm';
+import { QueryFailedError, Repository } from 'typeorm';
 import { AuthProvider, User, UserRole } from './entities/user/user.entity';
 import { UsersService } from './users.service';
 
@@ -35,6 +39,23 @@ const makeUser = (overrides: Partial<User> = {}): User =>
     ...overrides,
   }) as User;
 
+// The chain the service builds for select:false columns
+const makeQueryBuilder = (result: User | null) => {
+  const queryBuilder = {
+    addSelect: jest.fn(),
+    where: jest.fn(),
+    getOne: jest.fn().mockResolvedValue(result),
+  };
+  queryBuilder.addSelect.mockReturnValue(queryBuilder);
+  queryBuilder.where.mockReturnValue(queryBuilder);
+  return queryBuilder;
+};
+
+const uniqueViolation = () =>
+  new QueryFailedError('UPDATE "user" ...', [], {
+    code: '23505',
+  } as unknown as Error);
+
 describe('UsersService', () => {
   let service: UsersService;
   let userRepository: MockedRepository<User>;
@@ -46,6 +67,7 @@ describe('UsersService', () => {
       find: jest.fn(),
       findOne: jest.fn(),
       update: jest.fn(),
+      createQueryBuilder: jest.fn(),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -103,6 +125,32 @@ describe('UsersService', () => {
         service.create('user@test.com', 'Strong1!', 'User'),
       ).rejects.toThrow(new ConflictException('User already exists'));
     });
+
+    it('stores the address trimmed and lowercased', async () => {
+      jest.spyOn(service, 'findByEmail').mockResolvedValue(null);
+      userRepository.create?.mockImplementation(
+        (value: Partial<User>) => value,
+      );
+      userRepository.save?.mockImplementation((value: User) =>
+        Promise.resolve(value),
+      );
+
+      const result = await service.create(' Mixed@Case.COM ', 'Strong1!', 'U');
+
+      expect(result.email).toBe('mixed@case.com');
+    });
+
+    // Two signups racing for one address both pass the lookup; the unique
+    // constraint catches the second
+    it('throws conflict when a concurrent signup took the address', async () => {
+      jest.spyOn(service, 'findByEmail').mockResolvedValue(null);
+      userRepository.create?.mockReturnValue(makeUser());
+      userRepository.save?.mockRejectedValue(uniqueViolation());
+
+      await expect(
+        service.create('user@test.com', 'Strong1!', 'User'),
+      ).rejects.toThrow(new ConflictException('User already exists'));
+    });
   });
 
   describe('queries', () => {
@@ -136,19 +184,32 @@ describe('UsersService', () => {
   });
 
   describe('profile', () => {
-    it('getMe returns safe user without password', async () => {
-      const user = makeUser();
-      jest.spyOn(service, 'findById').mockResolvedValue(user);
+    it('getMe returns safe user without password, with the pending email', async () => {
+      const user = makeUser({
+        emailVerifiedAt: null,
+        pendingEmail: 'next@test.com',
+      });
+      const queryBuilder = makeQueryBuilder(user);
+      userRepository.createQueryBuilder?.mockReturnValue(queryBuilder);
 
       const result = await service.getMe(user.id);
 
+      // pendingEmail is select:false so joined relations never carry it
+      expect(queryBuilder.addSelect).toHaveBeenCalledWith('user.pendingEmail');
+      expect(queryBuilder.where).toHaveBeenCalledWith('user.id = :id', {
+        id: user.id,
+      });
       expect((result as Record<string, unknown>).password).toBeUndefined();
       expect(result.id).toBe(user.id);
       expect(result.email).toBe(user.email);
+      expect(result.emailVerifiedAt).toBeNull();
+      expect(result.pendingEmail).toBe('next@test.com');
     });
 
     it('getMe throws when user is missing', async () => {
-      jest.spyOn(service, 'findById').mockResolvedValue(null);
+      userRepository.createQueryBuilder?.mockReturnValue(
+        makeQueryBuilder(null),
+      );
 
       await expect(service.getMe('missing-user')).rejects.toThrow(
         new NotFoundException('User not found'),
@@ -170,16 +231,19 @@ describe('UsersService', () => {
         },
       });
 
-      jest
-        .spyOn(service, 'findById')
-        .mockResolvedValueOnce(user)
-        .mockResolvedValueOnce(updated);
-      jest.spyOn(service, 'findByEmail').mockResolvedValue(null);
+      jest.spyOn(service, 'findById').mockResolvedValueOnce(user);
+      // The response is re-read like GET /users/me, pending email included
+      userRepository.createQueryBuilder?.mockReturnValue(
+        makeQueryBuilder(
+          makeUser({ ...updated, pendingEmail: 'next@test.com' }),
+        ),
+      );
       userRepository.update?.mockResolvedValue({ affected: 1 });
 
       const result = await service.updateMe(user.id, {
         name: updated.name,
-        email: updated.email,
+        // Echoing the current address back is fine; it is never written
+        email: ' USER@test.com',
         phone: updated.phone,
         avatarUrl: updated.avatarUrl,
         address: updated.address,
@@ -187,7 +251,6 @@ describe('UsersService', () => {
 
       expect(userRepository.update).toHaveBeenCalledWith(user.id, {
         name: updated.name,
-        email: updated.email.toLowerCase(),
         phone: updated.phone,
         avatarUrl: updated.avatarUrl,
         address: updated.address,
@@ -195,20 +258,179 @@ describe('UsersService', () => {
       expect((result as Record<string, unknown>).password).toBeUndefined();
       expect(result.name).toBe(updated.name);
       expect(result.avatarUrl).toBe(updated.avatarUrl);
+      expect(result.pendingEmail).toBe('next@test.com');
     });
 
-    it('updateMe throws conflict if updating to an existing email', async () => {
+    // Changing the address needs the password and the new inbox
+    // (POST /auth/change-email); this endpoint took neither
+    it('updateMe refuses to change the email', async () => {
       const user = makeUser();
       jest.spyOn(service, 'findById').mockResolvedValue(user);
-      jest
-        .spyOn(service, 'findByEmail')
-        .mockResolvedValue(
-          makeUser({ id: 'other-user', email: 'taken@test.com' }),
-        );
 
       await expect(
-        service.updateMe(user.id, { email: 'taken@test.com' }),
+        service.updateMe(user.id, { name: 'New', email: 'other@test.com' }),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Email can no longer be changed here; use POST /auth/change-email',
+        ),
+      );
+      expect(userRepository.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('email verification and change', () => {
+    it('findByIdWithPassword selects the hash', async () => {
+      const queryBuilder = makeQueryBuilder(makeUser());
+      userRepository.createQueryBuilder?.mockReturnValue(queryBuilder);
+
+      await service.findByIdWithPassword('user-1');
+
+      expect(queryBuilder.addSelect).toHaveBeenCalledWith('user.password');
+      expect(queryBuilder.where).toHaveBeenCalledWith('user.id = :id', {
+        id: 'user-1',
+      });
+    });
+
+    it('stores a verification token hash and expiry', async () => {
+      const expiresAt = new Date('2026-10-24T12:00:00.000Z');
+
+      await service.setEmailVerificationToken('user-1', 'hash-1', expiresAt);
+
+      expect(userRepository.update).toHaveBeenCalledWith('user-1', {
+        emailVerificationTokenHash: 'hash-1',
+        emailVerificationExpiresAt: expiresAt,
+      });
+    });
+
+    it('finds an account by verification token hash, with its expiry', async () => {
+      const queryBuilder = makeQueryBuilder(makeUser());
+      userRepository.createQueryBuilder?.mockReturnValue(queryBuilder);
+
+      await service.findByEmailVerificationToken('hash-1');
+
+      expect(queryBuilder.addSelect).toHaveBeenCalledWith(
+        'user.emailVerificationExpiresAt',
+      );
+      expect(queryBuilder.where).toHaveBeenCalledWith(
+        'user.emailVerificationTokenHash = :tokenHash',
+        { tokenHash: 'hash-1' },
+      );
+    });
+
+    // Matching on the hash makes the update the single-use check
+    it('marks verified only while the token is still stored', async () => {
+      userRepository.update?.mockResolvedValueOnce({ affected: 1 });
+      userRepository.update?.mockResolvedValueOnce({ affected: 0 });
+
+      await expect(service.markEmailVerified('user-1', 'hash-1')).resolves.toBe(
+        true,
+      );
+      await expect(service.markEmailVerified('user-1', 'hash-1')).resolves.toBe(
+        false,
+      );
+      expect(userRepository.update).toHaveBeenCalledWith(
+        { id: 'user-1', emailVerificationTokenHash: 'hash-1' },
+        {
+          emailVerifiedAt: expect.any(Date) as Date,
+          emailVerificationTokenHash: null,
+          emailVerificationExpiresAt: null,
+        },
+      );
+    });
+
+    it('stores a pending change normalized', async () => {
+      const expiresAt = new Date('2026-10-23T13:00:00.000Z');
+
+      await service.setPendingEmailChange(
+        'user-1',
+        ' Next@Test.com',
+        'hash-2',
+        expiresAt,
+      );
+
+      expect(userRepository.update).toHaveBeenCalledWith('user-1', {
+        pendingEmail: 'next@test.com',
+        emailChangeTokenHash: 'hash-2',
+        emailChangeExpiresAt: expiresAt,
+      });
+    });
+
+    it('finds a pending change by token hash', async () => {
+      const queryBuilder = makeQueryBuilder(makeUser());
+      userRepository.createQueryBuilder?.mockReturnValue(queryBuilder);
+
+      await service.findByEmailChangeToken('hash-2');
+
+      expect(queryBuilder.addSelect).toHaveBeenCalledWith([
+        'user.pendingEmail',
+        'user.emailChangeExpiresAt',
+      ]);
+      expect(queryBuilder.where).toHaveBeenCalledWith(
+        'user.emailChangeTokenHash = :tokenHash',
+        { tokenHash: 'hash-2' },
+      );
+    });
+
+    it('applies a change once, verifying the new address and killing old links', async () => {
+      userRepository.update?.mockResolvedValueOnce({ affected: 1 });
+      userRepository.update?.mockResolvedValueOnce({ affected: 0 });
+
+      await expect(
+        service.applyEmailChange('user-1', 'hash-2', 'next@test.com'),
+      ).resolves.toBe(true);
+      await expect(
+        service.applyEmailChange('user-1', 'hash-2', 'next@test.com'),
+      ).resolves.toBe(false);
+      expect(userRepository.update).toHaveBeenCalledWith(
+        { id: 'user-1', emailChangeTokenHash: 'hash-2' },
+        {
+          email: 'next@test.com',
+          emailVerifiedAt: expect.any(Date) as Date,
+          pendingEmail: null,
+          emailChangeTokenHash: null,
+          emailChangeExpiresAt: null,
+          emailVerificationTokenHash: null,
+          emailVerificationExpiresAt: null,
+        },
+      );
+    });
+
+    it('turns a unique violation on apply into a conflict', async () => {
+      userRepository.update?.mockRejectedValue(uniqueViolation());
+
+      await expect(
+        service.applyEmailChange('user-1', 'hash-2', 'next@test.com'),
       ).rejects.toThrow(new ConflictException('Email is already in use'));
+    });
+
+    it('lets other database errors through', async () => {
+      const failure = new Error('connection lost');
+      userRepository.update?.mockRejectedValue(failure);
+
+      await expect(
+        service.applyEmailChange('user-1', 'hash-2', 'next@test.com'),
+      ).rejects.toBe(failure);
+    });
+
+    it('clears one pending change by token, or any by user', async () => {
+      await service.clearPendingEmailChange('user-1', 'hash-2');
+      await service.clearPendingEmailChange('user-1');
+
+      const cleared = {
+        pendingEmail: null,
+        emailChangeTokenHash: null,
+        emailChangeExpiresAt: null,
+      };
+      expect(userRepository.update).toHaveBeenNthCalledWith(
+        1,
+        { id: 'user-1', emailChangeTokenHash: 'hash-2' },
+        cleared,
+      );
+      expect(userRepository.update).toHaveBeenNthCalledWith(
+        2,
+        'user-1',
+        cleared,
+      );
     });
   });
 

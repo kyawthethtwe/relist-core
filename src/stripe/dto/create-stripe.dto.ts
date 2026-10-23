@@ -27,6 +27,11 @@ export class CreatePaymentIntentDto {
   @IsString()
   @IsOptional()
   description?: string;
+
+  // Sent as Stripe's Idempotency-Key, so a retried request returns the
+  // intent the first one created instead of a second live intent
+  @IsString()
+  idempotencyKey: string;
 }
 
 export class CreateCustomerDto {
@@ -59,6 +64,15 @@ export class CreateRefundDto {
   @IsOptional()
   @IsEnum(['duplicate', 'fraudulent', 'requested_by_customer'])
   reason?: 'duplicate' | 'fraudulent' | 'requested_by_customer';
+
+  @IsObject()
+  @IsOptional()
+  metadata?: Record<string, string>;
+
+  // Sent as Stripe's Idempotency-Key: a retried refund request returns the
+  // first one's result instead of moving the money twice
+  @IsString()
+  idempotencyKey: string;
 }
 
 export class RetrievePaymentIntentDto {
