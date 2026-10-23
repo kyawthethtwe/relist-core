@@ -286,8 +286,13 @@ export class ImagesService {
       );
     }
 
-    // Update the image with new values
-    Object.assign(image, updateImageDto);
+    // Copy only the editable fields. The DTO already drops the rest over
+    // HTTP, but a caller passing a wider object must still never re-parent
+    // the image to another entity.
+    const { alt, isMain, order } = updateImageDto;
+    if (alt !== undefined) image.alt = alt;
+    if (isMain !== undefined) image.isMain = isMain;
+    if (order !== undefined) image.order = order;
 
     return this.imageRepository.save(image);
   }

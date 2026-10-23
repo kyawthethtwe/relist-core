@@ -217,14 +217,17 @@ export class AuthController {
   }
 
   private getCookieOptions(maxAge: number): CookieOptions {
-    // In production the API and frontend live on different origins, and
-    // browsers only send cross-site cookies with SameSite=None + Secure.
-    // Locally (http) Secure cookies would be dropped, so keep Lax there.
+    // The frontend proxies the API under its own origin (revibe-app
+    // next.config.ts rewrites /api/*), so these cookies are first-party and
+    // Lax works everywhere. Lax is also the CSRF defence: browsers leave the
+    // cookies off cross-site form posts. SameSite=None was only needed while
+    // the browser called the API host directly. Locally (http) Secure cookies
+    // would be dropped, so Secure is production-only.
     const isProduction = this.configService.get('NODE_ENV') === 'production';
     return {
       httpOnly: true,
       secure: isProduction,
-      sameSite: isProduction ? 'none' : 'lax',
+      sameSite: 'lax',
       path: '/',
       maxAge,
     };

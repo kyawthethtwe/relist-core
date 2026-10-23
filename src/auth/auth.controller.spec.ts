@@ -61,8 +61,11 @@ describe('AuthController', () => {
     resetPassword: jest.Mock;
   };
   let usersService: { getMe: jest.Mock };
+  // Read by ConfigService.get at call time, so a test can switch to production
+  let nodeEnv: string;
 
   beforeEach(async () => {
+    nodeEnv = 'test';
     authService = {
       login: jest.fn(),
       register: jest.fn(),
@@ -78,7 +81,7 @@ describe('AuthController', () => {
     const configService = {
       get: jest.fn((key: string) => {
         const map: Record<string, string> = {
-          NODE_ENV: 'test',
+          NODE_ENV: nodeEnv,
           JWT_EXPIRES_IN: '15m',
           REFRESH_TOKEN_EXPIRES_IN: '7d',
         };
@@ -162,6 +165,43 @@ describe('AuthController', () => {
         role: user.role,
       },
     });
+  });
+
+  // The frontend proxies the API under its own origin, so the cookies are
+  // first-party: Lax keeps them off cross-site form posts (CSRF)
+  it('sets Secure, SameSite=Lax, httpOnly cookies in production', async () => {
+    nodeEnv = 'production';
+    const user = makeUser();
+    const res = makeResponse();
+    authService.login.mockResolvedValue({
+      access_token: 'access-token',
+      refresh_token: 'refresh-token',
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role,
+      },
+    });
+
+    await controller.login(
+      { user } as never,
+      { email: user.email, password: 'Strong1!' } as LoginDto,
+      res as unknown as Response,
+    );
+
+    for (const name of ['access_token', 'refresh_token']) {
+      expect(res.cookie).toHaveBeenCalledWith(
+        name,
+        expect.any(String),
+        expect.objectContaining({
+          httpOnly: true,
+          secure: true,
+          sameSite: 'lax',
+          path: '/',
+        }),
+      );
+    }
   });
 
   it('register delegates to service and sets auth cookies', async () => {

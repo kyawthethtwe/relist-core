@@ -471,44 +471,20 @@ export class ProductsService {
       }
     }
 
-    // Handle image replacement if new images are provided
-    if (files && files.length > 0) {
-      const oldImages = await this.imageService.findByEntity(id, 'product');
+    const { removeImageIds, ...productFields } = updateProductDto;
 
-      // Upload the new images first so a failed upload never destroys the
-      // existing ones
-      let newImages: Image[];
-      try {
-        newImages = await this.imageService.addMultipleImages(files, {
-          type: ImageType.PRODUCT,
-          entityId: id,
-          entityType: 'product',
-        });
-      } catch (error) {
-        console.error('Error replacing images:', error);
-        throw new BadRequestException('Failed to update product images');
-      }
-
-      // New images are in place; removing the old ones is best-effort
-      for (const oldImage of oldImages) {
-        try {
-          await this.imageService.remove(oldImage.id);
-        } catch (error) {
-          console.error(`Failed to remove old image ${oldImage.id}:`, error);
-        }
-      }
-
-      // The old main image is gone, so promote the first new image
-      if (newImages.length > 0) {
-        try {
-          await this.imageService.update(newImages[0].id, { isMain: true });
-        } catch (error) {
-          console.error('Failed to set main image:', error);
-        }
-      }
+    // Uploaded files join the gallery, and removeImageIds names the photos
+    // the seller deleted. Replacing the whole gallery on every upload meant
+    // adding one photo destroyed all the others.
+    if (files?.length || removeImageIds?.length) {
+      await this.updateProductImages(id, files ?? [], removeImageIds ?? []);
     }
 
-    await this.productRepository.update(id, updateProductDto);
+    // A photos-only edit has no columns to write, and TypeORM rejects an
+    // empty update
+    if (Object.keys(productFields).length > 0) {
+      await this.productRepository.update(id, productFields);
+    }
 
     // Invalidate relevant caches
     await this.cacheService.invalidateProductCache(
@@ -518,6 +494,66 @@ export class ProductsService {
     );
 
     return this.findOne(id, false);
+  }
+
+  // Adds uploaded files to a listing's gallery and deletes the photos named
+  // in removeImageIds, keeping exactly one main photo
+  private async updateProductImages(
+    productId: string,
+    files: Express.Multer.File[],
+    removeImageIds: string[],
+  ): Promise<void> {
+    const currentImages = await this.imageService.findByEntity(
+      productId,
+      'product',
+    );
+    const currentIds = new Set(currentImages.map((image) => image.id));
+    const toRemove = [...new Set(removeImageIds)];
+    if (toRemove.some((imageId) => !currentIds.has(imageId))) {
+      throw new BadRequestException(
+        'Some of the images to remove do not belong to this product',
+      );
+    }
+
+    // Upload first, so a failed upload never leaves the listing with fewer
+    // photos than it had
+    if (files.length > 0) {
+      try {
+        await this.imageService.addMultipleImages(files, {
+          type: ImageType.PRODUCT,
+          entityId: productId,
+          entityType: 'product',
+        });
+      } catch (error) {
+        console.error('Error adding images:', error);
+        throw new BadRequestException('Failed to update product images');
+      }
+    }
+
+    if (!toRemove.length) return;
+
+    // The new photos are in place; deleting the removed ones is best-effort
+    for (const imageId of toRemove) {
+      try {
+        await this.imageService.remove(imageId);
+      } catch (error) {
+        console.error(`Failed to remove image ${imageId}:`, error);
+      }
+    }
+
+    // Deleting the main photo leaves none, so promote the first remaining
+    // one (findByEntity orders by isMain, then order)
+    const remaining = await this.imageService.findByEntity(
+      productId,
+      'product',
+    );
+    if (remaining.length > 0 && !remaining.some((image) => image.isMain)) {
+      try {
+        await this.imageService.update(remaining[0].id, { isMain: true });
+      } catch (error) {
+        console.error('Failed to set main image:', error);
+      }
+    }
   }
 
   // delete product
