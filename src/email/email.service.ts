@@ -109,7 +109,7 @@ export class EmailService {
       <p><strong>Your message:</strong></p>
       <p>${safeMessage}</p>
       <br>
-      <p>Best regards,<br>SHE Team</p>
+      <p>Best regards,<br>The Relist team</p>
     `,
     };
 

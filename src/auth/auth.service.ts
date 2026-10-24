@@ -278,7 +278,7 @@ export class AuthService {
     await this.emailService
       .sendEmail({
         to: email,
-        subject: 'Reset your ReVibe password',
+        subject: 'Reset your Relist password',
         html: `
           <h1>Password Reset Request</h1>
           <p>We received a request to reset your password.</p>

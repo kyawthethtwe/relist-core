@@ -465,6 +465,20 @@ describe('TransactionService', () => {
       );
     });
 
+    it("refuses an order for the buyer's own listing", async () => {
+      userRepository.findOne?.mockResolvedValue(makeUser({ id: 'seller-1' }));
+      productRepository.find?.mockResolvedValue([
+        makeProduct({ id: 'product-1', sellerId: 'seller-1' }),
+      ]);
+
+      await expect(service.createTransaction('seller-1', dto)).rejects.toThrow(
+        new BadRequestException("You can't buy your own listing"),
+      );
+      // Nothing was reserved
+      expect(queryRunner.manager.update).not.toHaveBeenCalled();
+      expect(queryRunner.rollbackTransaction).toHaveBeenCalledTimes(1);
+    });
+
     it('fails when requested quantity exceeds stock', async () => {
       userRepository.findOne?.mockResolvedValue(makeUser({ id: 'buyer-1' }));
       productRepository.find?.mockResolvedValue([

@@ -647,7 +647,7 @@ describe('AuthService', () => {
         { to: string; subject: string; html: string },
       ];
       expect(payload.to).toBe(user.email);
-      expect(payload.subject).toBe('Reset your ReVibe password');
+      expect(payload.subject).toBe('Reset your Relist password');
       expect(payload.html).toContain('/auth/reset-password?token=');
       expect(payload.html).toContain(`email=${encodeURIComponent(user.email)}`);
     });

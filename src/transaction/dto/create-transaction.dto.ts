@@ -1,4 +1,6 @@
 import {
+  ArrayNotEmpty,
+  ArrayUnique,
   IsArray,
   IsDefined,
   IsNotEmpty,
@@ -69,6 +71,12 @@ export class CreateTransactionDto {
     type: [CreateTransactionItemDto],
   })
   @IsArray()
+  @ArrayNotEmpty({ message: 'An order needs at least one item' })
+  // One line per listing: a repeated product used to fail as "Some products
+  // not found"; its quantity is what buys more than one
+  @ArrayUnique((item: CreateTransactionItemDto) => item.productId, {
+    message: 'Each listing can only appear once in an order',
+  })
   @ValidateNested({ each: true })
   @Type(() => CreateTransactionItemDto)
   items: CreateTransactionItemDto[];

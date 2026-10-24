@@ -59,7 +59,7 @@ type UploadedImageInfo = {
 const seedUsers: SeedUser[] = [
   {
     email: 'admin@revibe.dev',
-    name: 'ReVibe Admin',
+    name: 'Relist Admin',
     role: UserRole.ADMIN,
     phone: '+6600000001',
     avatarUrl: 'https://picsum.photos/id/1005/300/300',

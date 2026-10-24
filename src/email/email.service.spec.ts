@@ -33,7 +33,7 @@ describe('EmailService', () => {
   const defaultConfig: Record<string, string | undefined> = {
     BREVO_API_KEY: 'xkeysib-test',
     BREVO_SENDER_EMAIL: 'no-reply@revibe.test',
-    BREVO_SENDER_NAME: 'ReVibe',
+    BREVO_SENDER_NAME: 'Relist Support',
     ADMIN_CONTACT_EMAIL: 'admin@revibe.test',
   };
 
@@ -104,7 +104,7 @@ describe('EmailService', () => {
         }),
       );
       expect(sentMessage(0)).toEqual({
-        sender: { email: 'no-reply@revibe.test', name: 'ReVibe' },
+        sender: { email: 'no-reply@revibe.test', name: 'Relist Support' },
         to: [{ email: 'buyer@test.com' }],
         subject: 'Hello',
         htmlContent: '<p>Hi</p>',
