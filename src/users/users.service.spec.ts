@@ -6,7 +6,7 @@ import {
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
-import { QueryFailedError, Repository } from 'typeorm';
+import { IsNull, LessThan, QueryFailedError, Repository } from 'typeorm';
 import { AuthProvider, User, UserRole } from './entities/user/user.entity';
 import { UsersService } from './users.service';
 
@@ -67,6 +67,7 @@ describe('UsersService', () => {
       find: jest.fn(),
       findOne: jest.fn(),
       update: jest.fn(),
+      delete: jest.fn(),
       createQueryBuilder: jest.fn(),
     };
 
@@ -91,7 +92,7 @@ describe('UsersService', () => {
     expect(service).toBeDefined();
   });
 
-  describe('create', () => {
+  describe('createPendingAccount', () => {
     it('creates user with hashed password when email is unique', async () => {
       const password = 'Strong1!';
       const user = makeUser();
@@ -99,7 +100,11 @@ describe('UsersService', () => {
       userRepository.create?.mockReturnValue(user);
       userRepository.save?.mockResolvedValue(user);
 
-      const result = await service.create(user.email, password, user.name);
+      const result = await service.createPendingAccount(
+        user.email,
+        password,
+        user.name,
+      );
 
       expect(userRepository.create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -118,11 +123,52 @@ describe('UsersService', () => {
       expect(result).toEqual(user);
     });
 
-    it('throws conflict when user already exists', async () => {
-      jest.spyOn(service, 'findByEmail').mockResolvedValue(makeUser());
+    it('throws conflict when a verified account has the address', async () => {
+      jest
+        .spyOn(service, 'findByEmail')
+        .mockResolvedValue(makeUser({ emailVerifiedAt: new Date() }));
 
       await expect(
-        service.create('user@test.com', 'Strong1!', 'User'),
+        service.createPendingAccount('user@test.com', 'Strong1!', 'User'),
+      ).rejects.toThrow(new ConflictException('User already exists'));
+      expect(userRepository.update).not.toHaveBeenCalled();
+    });
+
+    // A pending signup isn't an account yet: signing up again replaces it
+    it('takes over a pending signup with the new name and password', async () => {
+      const pending = makeUser({ id: 'user-1', emailVerifiedAt: null });
+      jest.spyOn(service, 'findByEmail').mockResolvedValue(pending);
+      userRepository.update?.mockResolvedValue({ affected: 1 });
+
+      const result = await service.createPendingAccount(
+        'user@test.com',
+        'Newer1!x',
+        'New Name',
+      );
+
+      const [criteria, changes] = (userRepository.update as jest.Mock).mock
+        .calls[0] as [
+        Record<string, unknown>,
+        { name: string; password: string },
+      ];
+      // Conditional, so a link opened in the meantime isn't undone
+      expect(criteria).toEqual({ id: 'user-1', emailVerifiedAt: IsNull() });
+      expect(changes.name).toBe('New Name');
+      expect(await bcrypt.compare('Newer1!x', changes.password)).toBe(true);
+      expect(userRepository.save).not.toHaveBeenCalled();
+      expect(result).toEqual(
+        expect.objectContaining({ id: 'user-1', name: 'New Name' }),
+      );
+    });
+
+    it('throws conflict when the pending signup was verified meanwhile', async () => {
+      jest
+        .spyOn(service, 'findByEmail')
+        .mockResolvedValue(makeUser({ emailVerifiedAt: null }));
+      userRepository.update?.mockResolvedValue({ affected: 0 });
+
+      await expect(
+        service.createPendingAccount('user@test.com', 'Strong1!', 'User'),
       ).rejects.toThrow(new ConflictException('User already exists'));
     });
 
@@ -135,7 +181,11 @@ describe('UsersService', () => {
         Promise.resolve(value),
       );
 
-      const result = await service.create(' Mixed@Case.COM ', 'Strong1!', 'U');
+      const result = await service.createPendingAccount(
+        ' Mixed@Case.COM ',
+        'Strong1!',
+        'U',
+      );
 
       expect(result.email).toBe('mixed@case.com');
     });
@@ -148,8 +198,34 @@ describe('UsersService', () => {
       userRepository.save?.mockRejectedValue(uniqueViolation());
 
       await expect(
-        service.create('user@test.com', 'Strong1!', 'User'),
+        service.createPendingAccount('user@test.com', 'Strong1!', 'User'),
       ).rejects.toThrow(new ConflictException('User already exists'));
+    });
+  });
+
+  describe('pending account cleanup', () => {
+    it('deletes a pending account only while it is still pending', async () => {
+      userRepository.delete?.mockResolvedValue({ affected: 1 });
+
+      await expect(service.deletePendingAccount('user-1')).resolves.toBe(true);
+      expect(userRepository.delete).toHaveBeenCalledWith({
+        id: 'user-1',
+        emailVerifiedAt: IsNull(),
+      });
+
+      userRepository.delete?.mockResolvedValue({ affected: 0 });
+      await expect(service.deletePendingAccount('user-1')).resolves.toBe(false);
+    });
+
+    it('deletes signups last touched before the cutoff', async () => {
+      const before = new Date('2026-10-18T00:00:00.000Z');
+      userRepository.delete?.mockResolvedValue({ affected: 3 });
+
+      await expect(service.deleteStalePendingAccounts(before)).resolves.toBe(3);
+      expect(userRepository.delete).toHaveBeenCalledWith({
+        emailVerifiedAt: IsNull(),
+        updatedAt: LessThan(before),
+      });
     });
   });
 

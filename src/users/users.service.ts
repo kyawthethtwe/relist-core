@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
-import { QueryFailedError, Repository } from 'typeorm';
+import { IsNull, LessThan, QueryFailedError, Repository } from 'typeorm';
 import { UpdateMeDto } from './dto/update-me.dto';
 import { User } from './entities/user/user.entity';
 import { normalizeEmail } from './normalize-email';
@@ -20,14 +20,35 @@ export class UsersService {
     private userRepository: Repository<User>,
   ) {}
 
-  async create(email: string, password: string, name: string): Promise<User> {
+  // Signing up only reserves the address: the account stays pending (no
+  // emailVerifiedAt) until its emailed link is opened, and a pending account
+  // counts as non-existent everywhere else. So signing up again with a
+  // pending address takes it over with the new name and password; the caller
+  // then sends a fresh link, which retires the old one.
+  async createPendingAccount(
+    email: string,
+    password: string,
+    name: string,
+  ): Promise<User> {
     const normalizedEmail = normalizeEmail(email);
     const existingUser = await this.findByEmail(normalizedEmail);
-    if (existingUser) {
+    if (existingUser?.emailVerifiedAt) {
       throw new ConflictException('User already exists');
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
+    if (existingUser) {
+      // Conditional, so a link opened in the meantime isn't undone
+      const result = await this.userRepository.update(
+        { id: existingUser.id, emailVerifiedAt: IsNull() },
+        { name, password: hashedPassword },
+      );
+      if (result.affected !== 1) {
+        throw new ConflictException('User already exists');
+      }
+      return { ...existingUser, name };
+    }
+
     const user = this.userRepository.create({
       email: normalizedEmail,
       password: hashedPassword,
@@ -127,6 +148,26 @@ export class UsersService {
       .addSelect('user.password')
       .where('user.id = :id', { id })
       .getOne();
+  }
+
+  // A pending signup holding an address someone else is moving to gives way.
+  // False when the account was verified in the meantime.
+  async deletePendingAccount(userId: string): Promise<boolean> {
+    const result = await this.userRepository.delete({
+      id: userId,
+      emailVerifiedAt: IsNull(),
+    });
+    return result.affected === 1;
+  }
+
+  // Signups never completed since `before`. A pending account can't sign
+  // in, so it owns no listings, orders or favourites that would block this.
+  async deleteStalePendingAccounts(before: Date): Promise<number> {
+    const result = await this.userRepository.delete({
+      emailVerifiedAt: IsNull(),
+      updatedAt: LessThan(before),
+    });
+    return result.affected ?? 0;
   }
 
   // Replaces any earlier token, so only the most recent link works

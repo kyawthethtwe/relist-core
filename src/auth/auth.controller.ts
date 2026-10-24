@@ -93,25 +93,27 @@ export class AuthController {
     return { user: result.user };
   }
 
-  // Each registration sends a welcome email, so this is a spam amplifier
+  // Each registration sends an email, so this is a spam amplifier. No
+  // session: the account is pending until the emailed link is opened.
   @Throttle({ default: { limit: 5, ttl: 60 * 60_000 } })
   @Public()
   @Post('register')
-  @ApiOperation({ summary: 'Register a new user' })
-  @ApiResponse({ status: 201, description: 'User registered successfully' })
-  @ApiResponse({ status: 409, description: 'User already exists' })
+  @ApiOperation({
+    summary: 'Start a signup; the emailed link completes the account',
+  })
+  @ApiResponse({ status: 201, description: 'Link sent; nobody is signed in' })
+  @ApiResponse({ status: 409, description: 'A verified account has the email' })
   @ApiResponse({ status: 400, description: 'Invalid input data' })
-  async register(
-    @Body() registerDto: RegisterDto,
-    @Res({ passthrough: true }) res: Response,
-  ) {
-    const result = await this.authService.register(
+  async register(@Body() registerDto: RegisterDto) {
+    const { email } = await this.authService.register(
       registerDto.email,
       registerDto.password,
       registerDto.name,
     );
-    this.setAuthCookies(res, result.access_token, result.refresh_token);
-    return { user: result.user };
+    return {
+      message: 'Check your email to finish creating your account',
+      email,
+    };
   }
 
   @Public()

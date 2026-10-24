@@ -37,27 +37,16 @@ export class EmailVerificationController {
   @Public()
   @Post('verify-email')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Verify an email address from the emailed link' })
-  @ApiResponse({ status: 200, description: 'Email address verified' })
+  @ApiOperation({
+    summary: 'Open the emailed signup link; this completes the account',
+  })
+  @ApiResponse({ status: 200, description: 'Account complete; sign in next' })
   @ApiResponse({ status: 400, description: 'Invalid, used or expired link' })
   async verifyEmail(@Body() emailTokenDto: EmailTokenDto) {
     const { email } = await this.emailVerificationService.verifyEmail(
       emailTokenDto.token,
     );
     return { message: 'Email address verified', email };
-  }
-
-  // Every call sends an email
-  @Throttle({ default: { limit: 3, ttl: 15 * 60_000 } })
-  @Post('resend-verification')
-  @HttpCode(HttpStatus.OK)
-  @ApiBearerAuth('JWT-auth')
-  @ApiOperation({ summary: 'Send a new verification email' })
-  @ApiResponse({ status: 200, description: 'Verification email sent' })
-  @ApiResponse({ status: 400, description: 'Email already verified' })
-  async resendVerification(@Req() req: RequestWithUser) {
-    await this.emailVerificationService.resendVerification(req.user.id);
-    return { message: 'Verification email sent' };
   }
 
   // Sends mail to an address the caller picks and reveals whether it already
