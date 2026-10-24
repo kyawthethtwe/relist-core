@@ -35,8 +35,8 @@ async function bootstrap() {
     process.env.ENABLE_SWAGGER === 'true';
 
   const config = new DocumentBuilder()
-    .setTitle('Second-Hand E-commerce API')
-    .setDescription('API for second-hand marketplace platform')
+    .setTitle('Relist API')
+    .setDescription('API for Relist, a second-hand marketplace')
     .setVersion('1.0')
     .addBearerAuth(
       {

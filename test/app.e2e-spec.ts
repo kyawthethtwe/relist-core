@@ -527,6 +527,34 @@ describe('Critical Flows (e2e)', () => {
       expect(transactionService.createTransaction).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['no items', [], 'An order needs at least one item'],
+      [
+        'the same listing twice',
+        [validItems[0], { ...validItems[0], quantity: 2 }],
+        'Each listing can only appear once in an order',
+      ],
+    ])('returns 400 for an order with %s', async (_case, items, message) => {
+      const response = await request(httpServer)
+        .post('/transaction')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({
+          items,
+          shippingInfo: {
+            recipientName: 'John Doe',
+            phone: '+66123456789',
+            address: 'Bangkok',
+          },
+        })
+        .expect(400);
+
+      expect((response.body as { message: string[] }).message).toContain(
+        message,
+      );
+      expect(transactionService.createTransaction).not.toHaveBeenCalled();
+    });
+
     it('trims shipping fields before storing them', async () => {
       await request(httpServer)
         .post('/transaction')

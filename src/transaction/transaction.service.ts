@@ -208,6 +208,12 @@ export class TransactionService {
         throw new BadRequestException('Some products not found');
       }
 
+      // Buying your own listing would charge commission on stock that never
+      // changes hands, and nobody would be the buyer to deliver it to
+      if (products.some((product) => product.sellerId === buyerId)) {
+        throw new BadRequestException("You can't buy your own listing");
+      }
+
       // 3. Check product availability and stock. Only ACTIVE listings are for
       // sale: the catalogue hides every other status, but a cart or a direct
       // product link can still point at one the seller has since marked sold

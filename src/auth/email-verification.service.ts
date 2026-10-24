@@ -65,8 +65,8 @@ export class EmailVerificationService {
     await this.emailService.sendEmail({
       to: user.email,
       subject: options.welcome
-        ? 'Welcome to Second-Hand Exchange'
-        : 'Verify your ReVibe email address',
+        ? 'Welcome to Relist'
+        : 'Verify your Relist email address',
       html: options.welcome
         ? `
           <h1>Hi ${safeName}, welcome aboard!</h1>
@@ -77,7 +77,7 @@ export class EmailVerificationService {
         `
         : `
           <h1>Verify your email address</h1>
-          <p>Hi ${safeName}, please confirm this is the email address for your ReVibe account:</p>
+          <p>Hi ${safeName}, please confirm this is the email address for your Relist account:</p>
           ${action}
           <p>This link expires in 24 hours. Earlier verification links no longer work.</p>
           <p>If you did not ask for this, you can safely ignore this email.</p>
@@ -173,10 +173,10 @@ export class EmailVerificationService {
     try {
       await this.emailService.sendEmail({
         to: pendingEmail,
-        subject: 'Confirm your new ReVibe email address',
+        subject: 'Confirm your new Relist email address',
         html: `
         <h1>Confirm your new email address</h1>
-        <p>Hi ${safeName}, you asked to move your ReVibe account to <strong>${safePendingEmail}</strong>.</p>
+        <p>Hi ${safeName}, you asked to move your Relist account to <strong>${safePendingEmail}</strong>.</p>
         ${this.linkOrToken('/auth/confirm-email-change', token, 'Confirm this address')}
         <p>Until you do, you keep signing in with your current address. This link expires in 1 hour.</p>
         <p>If you did not ask for this, ignore this email and nothing will change.</p>
@@ -255,10 +255,10 @@ export class EmailVerificationService {
 
     await this.emailService.sendEmail({
       to: user.email,
-      subject: 'Your ReVibe email address is being changed',
+      subject: 'Your Relist email address is being changed',
       html: `
         <h1>Your email address is being changed</h1>
-        <p>Hi ${escapeHtml(user.name || 'there')}, someone signed in to your ReVibe account asked to move it to <strong>${safePendingEmail}</strong>.</p>
+        <p>Hi ${escapeHtml(user.name || 'there')}, someone signed in to your Relist account asked to move it to <strong>${safePendingEmail}</strong>.</p>
         <p>Nothing changes unless the link sent to that address is opened within the hour.</p>
         <p>If this wasn't you, ${resetHint} now. That cancels the change and signs out every session.</p>
       `,

@@ -109,7 +109,7 @@ describe('EmailVerificationService', () => {
 
       const [email] = sentEmails();
       expect(email.to).toBe(user.email);
-      expect(email.subject).toBe('Verify your ReVibe email address');
+      expect(email.subject).toBe('Verify your Relist email address');
       // Links go to the primary APP_URL, like the password reset
       expect(email.html).toContain(
         'href="http://localhost:3000/auth/verify-email?token=',
@@ -130,7 +130,7 @@ describe('EmailVerificationService', () => {
       );
 
       const [email] = sentEmails();
-      expect(email.subject).toBe('Welcome to Second-Hand Exchange');
+      expect(email.subject).toBe('Welcome to Relist');
       expect(email.html).toContain('&lt;img src=x onerror=alert(1)&gt;');
       expect(email.html).not.toContain('<img');
     });
