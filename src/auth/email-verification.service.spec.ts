@@ -51,6 +51,8 @@ describe('EmailVerificationService', () => {
     findByEmailChangeToken: jest.Mock;
     applyEmailChange: jest.Mock;
     clearPendingEmailChange: jest.Mock;
+    deletePendingAccount: jest.Mock;
+    deleteStalePendingAccounts: jest.Mock;
   };
   let emailService: { sendEmail: jest.Mock };
   let config: Record<string, string | undefined>;
@@ -79,6 +81,8 @@ describe('EmailVerificationService', () => {
       findByEmailChangeToken: jest.fn(),
       applyEmailChange: jest.fn().mockResolvedValue(true),
       clearPendingEmailChange: jest.fn().mockResolvedValue(undefined),
+      deletePendingAccount: jest.fn().mockResolvedValue(true),
+      deleteStalePendingAccounts: jest.fn().mockResolvedValue(0),
     };
     emailService = { sendEmail: jest.fn().mockResolvedValue(undefined) };
 
@@ -109,7 +113,7 @@ describe('EmailVerificationService', () => {
 
       const [email] = sentEmails();
       expect(email.to).toBe(user.email);
-      expect(email.subject).toBe('Verify your Relist email address');
+      expect(email.subject).toBe('Finish creating your Relist account');
       // Links go to the primary APP_URL, like the password reset
       expect(email.html).toContain(
         'href="http://localhost:3000/auth/verify-email?token=',
@@ -123,16 +127,45 @@ describe('EmailVerificationService', () => {
       );
     });
 
-    it('sends the welcome copy on signup and escapes the name', async () => {
+    it('escapes the name', async () => {
       await service.sendVerificationEmail(
         makeUser({ name: '<img src=x onerror=alert(1)>' }),
-        { welcome: true },
       );
 
       const [email] = sentEmails();
-      expect(email.subject).toBe('Welcome to Relist');
       expect(email.html).toContain('&lt;img src=x onerror=alert(1)&gt;');
       expect(email.html).not.toContain('<img');
+    });
+
+    // The signup can't be completed without the email
+    it('passes a failed send on in production', async () => {
+      config.NODE_ENV = 'production';
+      emailService.sendEmail.mockRejectedValue(new Error('Brevo down'));
+
+      await expect(service.sendVerificationEmail(makeUser())).rejects.toThrow(
+        'Brevo down',
+      );
+    });
+
+    // Email is often not configured locally; the link goes to the log so the
+    // signup can still be finished
+    it('logs the link instead outside production', async () => {
+      config.NODE_ENV = 'development';
+      emailService.sendEmail.mockRejectedValue(new Error('not configured'));
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+
+      await expect(
+        service.sendVerificationEmail(makeUser()),
+      ).resolves.toBeUndefined();
+
+      const [message] = warn.mock.calls[0] as [string];
+      const token = /token=([0-9a-f]{64})/.exec(message)?.[1] ?? '';
+      expect(message).toContain('http://localhost:3000/auth/verify-email');
+      const [, tokenHash] = usersService.setEmailVerificationToken.mock
+        .calls[0] as [string, string];
+      expect(sha256(token)).toBe(tokenHash);
     });
 
     it('issues a different token every time', async () => {
@@ -151,36 +184,6 @@ describe('EmailVerificationService', () => {
       const [{ html }] = sentEmails();
       expect(html).not.toContain('href=');
       expect(html).toMatch(/<strong>[0-9a-f]{64}<\/strong>/);
-    });
-  });
-
-  describe('resendVerification', () => {
-    it('sends a new link to an unverified user', async () => {
-      usersService.findById.mockResolvedValue(makeUser());
-
-      await service.resendVerification('user-1');
-
-      expect(usersService.setEmailVerificationToken).toHaveBeenCalledTimes(1);
-      expect(sentEmails()).toHaveLength(1);
-    });
-
-    it('refuses once the address is verified', async () => {
-      usersService.findById.mockResolvedValue(
-        makeUser({ emailVerifiedAt: new Date(now - HOUR) }),
-      );
-
-      await expect(service.resendVerification('user-1')).rejects.toThrow(
-        new BadRequestException('Your email address is already verified'),
-      );
-      expect(emailService.sendEmail).not.toHaveBeenCalled();
-    });
-
-    it('throws when the user is gone', async () => {
-      usersService.findById.mockResolvedValue(null);
-
-      await expect(service.resendVerification('missing')).rejects.toThrow(
-        NotFoundException,
-      );
     });
   });
 
@@ -218,7 +221,7 @@ describe('EmailVerificationService', () => {
       );
 
       await expect(service.verifyEmail('old-token')).rejects.toThrow(
-        'This verification link has expired. Request a new one from your account.',
+        'This link has expired. Sign up again with the same email to get a new one.',
       );
       expect(usersService.markEmailVerified).not.toHaveBeenCalled();
     });
@@ -335,8 +338,21 @@ describe('EmailVerificationService', () => {
       );
     });
 
+    // A pending signup doesn't own the address yet
+    it('allows an address only a pending signup holds', async () => {
+      usersService.findByEmail.mockResolvedValue(
+        makeUser({ id: 'other', emailVerifiedAt: null }),
+      );
+
+      await expect(
+        service.requestEmailChange(user.id, 'held@test.com', 'Current1!'),
+      ).resolves.toEqual({ pendingEmail: 'held@test.com' });
+    });
+
     it('rejects an address another account uses', async () => {
-      usersService.findByEmail.mockResolvedValue(makeUser({ id: 'other' }));
+      usersService.findByEmail.mockResolvedValue(
+        makeUser({ id: 'other', emailVerifiedAt: new Date(now - HOUR) }),
+      );
 
       await expect(
         service.requestEmailChange(user.id, 'taken@test.com', 'Current1!'),
@@ -428,7 +444,11 @@ describe('EmailVerificationService', () => {
     it('refuses, and drops the change, when the address was taken since', async () => {
       usersService.findByEmailChangeToken.mockResolvedValue(pendingUser());
       usersService.findByEmail.mockResolvedValue(
-        makeUser({ id: 'newcomer', email: 'new@test.com' }),
+        makeUser({
+          id: 'newcomer',
+          email: 'new@test.com',
+          emailVerifiedAt: new Date(now - HOUR),
+        }),
       );
 
       await expect(service.confirmEmailChange('the-token')).rejects.toThrow(
@@ -440,6 +460,42 @@ describe('EmailVerificationService', () => {
         'user-1',
         sha256('the-token'),
       );
+    });
+
+    it('removes a signup still pending on the address, then moves the account', async () => {
+      usersService.findByEmailChangeToken.mockResolvedValue(pendingUser());
+      usersService.findByEmail.mockResolvedValue(
+        makeUser({
+          id: 'newcomer',
+          email: 'new@test.com',
+          emailVerifiedAt: null,
+        }),
+      );
+
+      await expect(service.confirmEmailChange('the-token')).resolves.toEqual({
+        email: 'new@test.com',
+      });
+      expect(usersService.deletePendingAccount).toHaveBeenCalledWith(
+        'newcomer',
+      );
+      expect(usersService.applyEmailChange).toHaveBeenCalled();
+    });
+
+    it('refuses when that signup was completed in the meantime', async () => {
+      usersService.findByEmailChangeToken.mockResolvedValue(pendingUser());
+      usersService.findByEmail.mockResolvedValue(
+        makeUser({
+          id: 'newcomer',
+          email: 'new@test.com',
+          emailVerifiedAt: null,
+        }),
+      );
+      usersService.deletePendingAccount.mockResolvedValue(false);
+
+      await expect(service.confirmEmailChange('the-token')).rejects.toThrow(
+        new ConflictException('Email is already in use'),
+      );
+      expect(usersService.applyEmailChange).not.toHaveBeenCalled();
     });
 
     it('drops the change when a signup wins the race for the address', async () => {
@@ -464,6 +520,29 @@ describe('EmailVerificationService', () => {
       await expect(service.confirmEmailChange('the-token')).rejects.toThrow(
         new BadRequestException(INVALID_LINK),
       );
+    });
+  });
+
+  describe('removeStalePendingAccounts', () => {
+    it('removes signups not touched for 7 days', async () => {
+      usersService.deleteStalePendingAccounts.mockResolvedValue(2);
+
+      await service.removeStalePendingAccounts();
+
+      expect(usersService.deleteStalePendingAccounts).toHaveBeenCalledWith(
+        new Date(now - 7 * 24 * HOUR),
+      );
+    });
+
+    it('never throws, since it runs on a schedule', async () => {
+      usersService.deleteStalePendingAccounts.mockRejectedValue(
+        new Error('db down'),
+      );
+      jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+
+      await expect(
+        service.removeStalePendingAccounts(),
+      ).resolves.toBeUndefined();
     });
   });
 });

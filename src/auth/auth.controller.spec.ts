@@ -233,45 +233,27 @@ describe('AuthController', () => {
     }
   });
 
-  it('register delegates to service and sets auth cookies', async () => {
+  // The account is pending until the emailed link is opened, so signing
+  // up starts no session
+  it('register starts a pending signup and sets no cookies', async () => {
     const user = makeUser();
-    const res = makeResponse();
     const dto: RegisterDto = {
       email: user.email,
       password: 'Strong1!',
       name: user.name,
     };
-    authService.register.mockResolvedValue({
-      access_token: 'access-token',
-      refresh_token: 'refresh-token',
-      user: {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        role: user.role,
-      },
-    });
+    authService.register.mockResolvedValue({ email: user.email });
 
-    const result = await controller.register(dto, res as unknown as Response);
+    const result = await controller.register(dto);
 
     expect(authService.register).toHaveBeenCalledWith(
       dto.email,
       dto.password,
       dto.name,
     );
-    expect(res.cookie.mock.calls).toEqual(
-      expect.arrayContaining([
-        ['access_token', 'access-token', expect.any(Object)],
-        ['refresh_token', 'refresh-token', expect.any(Object)],
-      ]),
-    );
     expect(result).toEqual({
-      user: {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        role: user.role,
-      },
+      message: 'Check your email to finish creating your account',
+      email: user.email,
     });
   });
 

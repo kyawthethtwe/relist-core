@@ -6,6 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import * as bcrypt from 'bcrypt';
 import { createHash, randomBytes } from 'crypto';
 import { getPrimaryAppUrl } from 'src/common/utils/app-url';
@@ -19,8 +20,10 @@ const INVALID_LINK = 'This link is invalid or has already been used';
 
 type EmailRecipient = Pick<User, 'id' | 'email' | 'name'>;
 
-// Verifies signup addresses and moves accounts to a new address. Nothing is
-// gated on verification yet; the frontend only reminds unverified users.
+// Completes signups and moves accounts to a new address. A signup is only
+// a pending account until its emailed link is opened: until then it counts
+// as non-existent for sign-in, password resets and email changes, and
+// signing up again with the address replaces it.
 //
 // Link tokens live on the user row (hashed, with an expiry), not in the auth
 // cache. That cache is in-memory, so every deploy or restart would silently
@@ -35,6 +38,8 @@ export class EmailVerificationService {
   private readonly VERIFICATION_EXPIRY = 24 * 60 * 60 * 1000; // 24 hours
   // Moves the sign-in address, so it gets a password reset's lifetime
   private readonly EMAIL_CHANGE_EXPIRY = 60 * 60 * 1000; // 1 hour
+  // A signup nobody completes is dropped this long after its last attempt
+  private readonly PENDING_ACCOUNT_LIFETIME = 7 * 24 * 60 * 60 * 1000; // 7 days
 
   constructor(
     private usersService: UsersService,
@@ -42,12 +47,12 @@ export class EmailVerificationService {
     private emailService: EmailService,
   ) {}
 
-  // Issues a fresh link, retiring any earlier one. On signup the welcome and
-  // the verification go out as one email.
-  async sendVerificationEmail(
-    user: EmailRecipient,
-    options: { welcome?: boolean } = {},
-  ): Promise<void> {
+  // Issues a fresh link for a pending signup, retiring any earlier one.
+  // The account only exists once the link is opened, so a failed send
+  // reaches the caller. Development is the exception: email is often not
+  // configured there, so the link is logged instead and signups can still
+  // be completed locally.
+  async sendVerificationEmail(user: EmailRecipient): Promise<void> {
     const token = this.createToken();
     await this.usersService.setEmailVerificationToken(
       user.id,
@@ -56,45 +61,33 @@ export class EmailVerificationService {
     );
 
     const safeName = escapeHtml(user.name || 'there');
-    const action = this.linkOrToken(
-      '/auth/verify-email',
-      token,
-      'Verify my email address',
-    );
-
-    await this.emailService.sendEmail({
-      to: user.email,
-      subject: options.welcome
-        ? 'Welcome to Relist'
-        : 'Verify your Relist email address',
-      html: options.welcome
-        ? `
-          <h1>Hi ${safeName}, welcome aboard!</h1>
-          <p>Your account has been created successfully. Please confirm this is your email address:</p>
-          ${action}
-          <p>This link expires in 24 hours.</p>
-          <p>If you did not sign up, please ignore this email.</p>
-        `
-        : `
-          <h1>Verify your email address</h1>
-          <p>Hi ${safeName}, please confirm this is the email address for your Relist account:</p>
-          ${action}
-          <p>This link expires in 24 hours. Earlier verification links no longer work.</p>
-          <p>If you did not ask for this, you can safely ignore this email.</p>
+    try {
+      await this.emailService.sendEmail({
+        to: user.email,
+        subject: 'Finish creating your Relist account',
+        html: `
+          <h1>Hi ${safeName}, one more step</h1>
+          <p>Confirm this email address to finish creating your Relist account:</p>
+          ${this.linkOrToken('/auth/verify-email', token, 'Verify my email address')}
+          <p>This link expires in 24 hours. Earlier links no longer work.</p>
+          <p>If you did not sign up, ignore this email and no account will be created.</p>
         `,
-    });
-  }
-
-  async resendVerification(userId: string): Promise<void> {
-    const user = await this.usersService.findById(userId);
-    if (!user) {
-      throw new NotFoundException('User not found');
+      });
+    } catch (error) {
+      if (this.configService.get<string>('NODE_ENV') === 'production') {
+        throw error;
+      }
+      const appUrl = this.getPrimaryAppUrl();
+      this.logger.warn(
+        `Verification email to ${user.email} not sent (${
+          error instanceof Error ? error.message : 'unknown error'
+        }). Development only: finish the signup at ${
+          appUrl
+            ? `${appUrl}/auth/verify-email?token=${encodeURIComponent(token)}`
+            : `token ${token}`
+        }`,
+      );
     }
-    if (user.emailVerifiedAt) {
-      throw new BadRequestException('Your email address is already verified');
-    }
-
-    await this.sendVerificationEmail(user);
   }
 
   // Returns the verified address so a signed-in page can tell whether the
@@ -109,7 +102,7 @@ export class EmailVerificationService {
     }
     if (this.isExpired(user.emailVerificationExpiresAt)) {
       throw new BadRequestException(
-        'This verification link has expired. Request a new one from your account.',
+        'This link has expired. Sign up again with the same email to get a new one.',
       );
     }
 
@@ -151,8 +144,9 @@ export class EmailVerificationService {
 
     // This answers whether an address has an account. It runs only after the
     // password check, and the route is throttled, so it can't be used to sweep
-    // a list of addresses.
-    if (await this.usersService.findByEmail(pendingEmail)) {
+    // a list of addresses. A pending signup doesn't count: the address isn't
+    // anyone's until its link is opened.
+    if ((await this.usersService.findByEmail(pendingEmail))?.emailVerifiedAt) {
       throw new ConflictException('Email is already in use');
     }
 
@@ -216,9 +210,15 @@ export class EmailVerificationService {
     }
 
     // A pending address reserves nothing, so someone may have signed up with
-    // it since the link went out. The change can then never complete; drop it.
+    // it since the link went out. A signup still pending gives the address
+    // up; a completed one means the change can never happen, so it's dropped.
     const owner = await this.usersService.findByEmail(user.pendingEmail);
-    if (owner && owner.id !== user.id) {
+    if (
+      owner &&
+      owner.id !== user.id &&
+      (owner.emailVerifiedAt ||
+        !(await this.usersService.deletePendingAccount(owner.id)))
+    ) {
       await this.usersService.clearPendingEmailChange(user.id, tokenHash);
       throw new ConflictException('Email is already in use');
     }
@@ -242,6 +242,23 @@ export class EmailVerificationService {
     }
 
     return { email: user.pendingEmail };
+  }
+
+  // Frees the addresses of signups nobody completed. The clock is updatedAt,
+  // which every new signup attempt for the address moves forward. Never
+  // throws: it runs on a schedule.
+  @Cron(CronExpression.EVERY_DAY_AT_3AM)
+  async removeStalePendingAccounts(): Promise<void> {
+    try {
+      const removed = await this.usersService.deleteStalePendingAccounts(
+        new Date(Date.now() - this.PENDING_ACCOUNT_LIFETIME),
+      );
+      if (removed) {
+        this.logger.log(`Removed ${removed} signup(s) never completed`);
+      }
+    } catch (error) {
+      this.logger.error('Could not remove stale pending signups:', error);
+    }
   }
 
   private async sendEmailChangeNotice(

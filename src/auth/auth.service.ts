@@ -1,7 +1,6 @@
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import {
   BadRequestException,
-  ConflictException,
   Inject,
   Injectable,
   NotFoundException,
@@ -74,7 +73,11 @@ export class AuthService {
     }
 
     const user = await this.usersService.findByEmailWithPassword(email);
-    if (user?.password && (await bcrypt.compare(pass, user.password))) {
+    const passwordMatches =
+      !!user?.password && (await bcrypt.compare(pass, user.password));
+    // A pending signup (email never verified) isn't an account yet: it fails
+    // exactly like an unknown address, so sign-in reveals nothing about it
+    if (passwordMatches && user?.emailVerifiedAt) {
       await this.resetLoginAttempts(email);
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { password, ...result } = user;
@@ -212,12 +215,11 @@ export class AuthService {
     };
   }
 
+  // Signup ends at "check your inbox": the account is pending until its
+  // emailed link is opened, so there is no session yet. Signing up again with
+  // a pending address replaces it and sends a new link; that is also how a
+  // lost or expired link is replaced.
   async register(email: string, password: string, name: string) {
-    const existingUser = await this.usersService.findByEmail(email);
-    if (existingUser) {
-      throw new ConflictException('User already exists');
-    }
-
     // Password strength validation
     if (!this.isPasswordStrong(password)) {
       throw new BadRequestException(
@@ -225,20 +227,17 @@ export class AuthService {
       );
     }
 
-    const user = await this.usersService.create(email, password, name);
+    const user = await this.usersService.createPendingAccount(
+      email,
+      password,
+      name,
+    );
 
-    // Fire-and-forget so registration is not blocked by email failures. The
-    // welcome email carries the verification link; a lost one can be resent
-    // from the account.
-    this.emailVerificationService
-      .sendVerificationEmail(user, { welcome: true })
-      .catch((err: unknown) => {
-        const message =
-          err instanceof Error ? err.message : JSON.stringify(err ?? {});
-        console.error('Failed to send welcome email:', message);
-      });
+    // Awaited: without the email the signup can't be completed, so the
+    // person has to hear that it failed and try again
+    await this.emailVerificationService.sendVerificationEmail(user);
 
-    return this.login(user);
+    return { email: user.email };
   }
 
   // The session is found through the refresh token, not the access token, so
@@ -256,8 +255,9 @@ export class AuthService {
 
   async requestPasswordReset(email: string): Promise<void> {
     const user = await this.usersService.findByEmail(email);
-    if (!user) {
-      // Don't reveal if user exists or not
+    // A pending signup counts as no account: a reset would otherwise be a
+    // way round the verification link. Either way the caller sees the same.
+    if (!user?.emailVerifiedAt) {
       return;
     }
 

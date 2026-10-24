@@ -3,6 +3,7 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -50,7 +51,7 @@ describe('AuthService', () => {
   let usersService: {
     findByEmail: jest.Mock;
     findByEmailWithPassword: jest.Mock;
-    create: jest.Mock;
+    createPendingAccount: jest.Mock;
     findById: jest.Mock;
     updatePassword: jest.Mock;
     clearPendingEmailChange: jest.Mock;
@@ -69,7 +70,7 @@ describe('AuthService', () => {
     usersService = {
       findByEmail: jest.fn(),
       findByEmailWithPassword: jest.fn(),
-      create: jest.fn(),
+      createPendingAccount: jest.fn(),
       findById: jest.fn(),
       updatePassword: jest.fn(),
       clearPendingEmailChange: jest.fn().mockResolvedValue(undefined),
@@ -145,7 +146,7 @@ describe('AuthService', () => {
     it('returns user without password and resets attempts on valid credentials', async () => {
       const password = 'Strong1!';
       const hashed = await bcrypt.hash(password, 10);
-      const user = makeUser({ password: hashed });
+      const user = makeUser({ password: hashed, emailVerifiedAt: new Date() });
       cacheManager.get.mockResolvedValue(0);
       usersService.findByEmailWithPassword.mockResolvedValue(user);
 
@@ -163,6 +164,27 @@ describe('AuthService', () => {
       expect(cacheManager.del).toHaveBeenCalledWith(
         `login_attempts:${user.email}`,
       );
+    });
+
+    // A pending signup isn't an account yet: the right password fails the
+    // same way a wrong one does, and counts toward the lockout
+    it('treats an unverified signup like a wrong password', async () => {
+      const user = makeUser({
+        password: await bcrypt.hash('Strong1!', 10),
+        emailVerifiedAt: null,
+      });
+      cacheManager.get.mockResolvedValueOnce(0).mockResolvedValueOnce(0);
+      usersService.findByEmailWithPassword.mockResolvedValue(user);
+
+      const result = await service.validateUser(user.email, 'Strong1!');
+
+      expect(result).toBeNull();
+      expect(cacheManager.set).toHaveBeenCalledWith(
+        `login_attempts:${user.email}`,
+        1,
+        15 * 60 * 1000,
+      );
+      expect(cacheManager.del).not.toHaveBeenCalled();
     });
 
     it('increments login attempts and returns null on invalid credentials', async () => {
@@ -503,77 +525,57 @@ describe('AuthService', () => {
   });
 
   describe('register', () => {
-    it('throws when email already exists', async () => {
-      usersService.findByEmail.mockResolvedValue(makeUser());
+    it('passes on the conflict for an address a verified account has', async () => {
+      usersService.createPendingAccount.mockRejectedValue(
+        new ConflictException('User already exists'),
+      );
 
       await expect(
         service.register('user@test.com', 'Strong1!', 'User'),
       ).rejects.toThrow(new ConflictException('User already exists'));
+      expect(
+        emailVerificationService.sendVerificationEmail,
+      ).not.toHaveBeenCalled();
     });
 
     it('throws when password is weak', async () => {
-      usersService.findByEmail.mockResolvedValue(null);
-
       await expect(
         service.register('user@test.com', 'weak', 'User'),
       ).rejects.toThrow(BadRequestException);
+      expect(usersService.createPendingAccount).not.toHaveBeenCalled();
     });
 
-    it('creates user, logs in, and sends the welcome-and-verify email without blocking register', async () => {
-      const user = makeUser();
-      usersService.findByEmail.mockResolvedValue(null);
-      usersService.create.mockResolvedValue(user);
-      const loginSpy = jest.spyOn(service, 'login').mockResolvedValue({
-        access_token: 'access-token',
-        refresh_token: 'refresh-token',
-        user: {
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          role: user.role,
-          phone: user.phone,
-          avatarUrl: user.avatarUrl,
-          address: user.address,
-          emailVerifiedAt: null,
-        },
-      });
+    it('saves a pending account and emails its link, with no session', async () => {
+      const user = makeUser({ emailVerifiedAt: null });
+      usersService.createPendingAccount.mockResolvedValue(user);
+      const loginSpy = jest.spyOn(service, 'login');
 
       const result = await service.register(user.email, 'Strong1!', user.name);
 
-      expect(usersService.create).toHaveBeenCalledWith(
+      expect(usersService.createPendingAccount).toHaveBeenCalledWith(
         user.email,
         'Strong1!',
         user.name,
       );
-      expect(loginSpy).toHaveBeenCalledWith(user);
       expect(
         emailVerificationService.sendVerificationEmail,
-      ).toHaveBeenCalledWith(user, { welcome: true });
-      expect(result.user.email).toBe(user.email);
-      expect(result.user.emailVerifiedAt).toBeNull();
+      ).toHaveBeenCalledWith(user);
+      expect(loginSpy).not.toHaveBeenCalled();
+      expect(cacheManager.set).not.toHaveBeenCalled();
+      expect(result).toEqual({ email: user.email });
     });
 
-    it('still registers when the verification email fails', async () => {
-      const user = makeUser();
-      usersService.findByEmail.mockResolvedValue(null);
-      usersService.create.mockResolvedValue(user);
+    // Without the email the signup can't be completed, so the person has to
+    // hear that it failed
+    it('fails when the link email cannot be sent', async () => {
+      usersService.createPendingAccount.mockResolvedValue(makeUser());
       emailVerificationService.sendVerificationEmail.mockRejectedValue(
-        new Error('Resend is down'),
+        new ServiceUnavailableException('Email service is not configured'),
       );
-      const consoleError = jest
-        .spyOn(console, 'error')
-        .mockImplementation(() => undefined);
 
       await expect(
-        service.register(user.email, 'Strong1!', user.name),
-      ).resolves.toHaveProperty('user.id', user.id);
-      // Let the fire-and-forget rejection settle
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(consoleError).toHaveBeenCalledWith(
-        'Failed to send welcome email:',
-        'Resend is down',
-      );
-      consoleError.mockRestore();
+        service.register('user@test.com', 'Strong1!', 'User'),
+      ).rejects.toThrow(ServiceUnavailableException);
     });
   });
 
@@ -626,8 +628,19 @@ describe('AuthService', () => {
       expect(emailService.sendEmail).not.toHaveBeenCalled();
     });
 
+    // Otherwise a reset would be a way round the signup link
+    it('does nothing for a signup that was never verified', async () => {
+      usersService.findByEmail.mockResolvedValue(
+        makeUser({ emailVerifiedAt: null }),
+      );
+
+      await service.requestPasswordReset('user@test.com');
+      expect(cacheManager.set).not.toHaveBeenCalled();
+      expect(emailService.sendEmail).not.toHaveBeenCalled();
+    });
+
     it('stores hashed reset token and sends reset link when user exists', async () => {
-      const user = makeUser();
+      const user = makeUser({ emailVerifiedAt: new Date() });
       usersService.findByEmail.mockResolvedValue(user);
 
       await service.requestPasswordReset(user.email);
@@ -653,7 +666,9 @@ describe('AuthService', () => {
     });
 
     it('falls back to showing token text when APP_URL is unavailable', async () => {
-      usersService.findByEmail.mockResolvedValue(makeUser());
+      usersService.findByEmail.mockResolvedValue(
+        makeUser({ emailVerifiedAt: new Date() }),
+      );
       configService.get.mockImplementation((key: string) => {
         const map: Record<string, string | undefined> = {
           JWT_SECRET: 'jwt-secret',
@@ -874,7 +889,7 @@ describe('AuthService sessions (real JwtService and cache)', () => {
     REFRESH_TOKEN_EXPIRES_IN: '7d',
     APP_URL: 'http://localhost:3000',
   };
-  const user = makeUser();
+  const user = makeUser({ emailVerifiedAt: new Date() });
   let service: AuthService;
   let emailService: { sendEmail: jest.Mock };
   let now: number;

@@ -25,7 +25,6 @@ describe('Email verification and change (e2e)', () => {
   let httpServer: Parameters<typeof request>[0];
   let service: {
     verifyEmail: jest.Mock;
-    resendVerification: jest.Mock;
     requestEmailChange: jest.Mock;
     confirmEmailChange: jest.Mock;
   };
@@ -46,7 +45,6 @@ describe('Email verification and change (e2e)', () => {
   beforeEach(async () => {
     service = {
       verifyEmail: jest.fn().mockResolvedValue({ email: 'user@test.com' }),
-      resendVerification: jest.fn().mockResolvedValue(undefined),
       requestEmailChange: jest
         .fn()
         .mockResolvedValue({ pendingEmail: 'new@test.com' }),
@@ -216,24 +214,13 @@ describe('Email verification and change (e2e)', () => {
         .expect(429);
     });
 
-    it('needs a session to resend the verification email', async () => {
-      await request(httpServer).post('/auth/resend-verification').expect(401);
-      expect(service.resendVerification).not.toHaveBeenCalled();
-    });
-
-    it('resends the verification email, at most 3 times per 15 minutes', async () => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const response = await request(httpServer)
-          .post('/auth/resend-verification')
-          .set('Cookie', accessCookie())
-          .expect(200);
-        expect(response.body).toEqual({ message: 'Verification email sent' });
-      }
-      expect(service.resendVerification).toHaveBeenCalledWith('user-1');
+    // A pending signup can't sign in, so a session-bound resend would be
+    // unreachable; signing up again is how a new link is requested
+    it('has no resend route any more', async () => {
       await request(httpServer)
         .post('/auth/resend-verification')
         .set('Cookie', accessCookie())
-        .expect(429);
+        .expect(404);
     });
   });
 });
