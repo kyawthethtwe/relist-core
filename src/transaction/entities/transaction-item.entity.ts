@@ -12,22 +12,26 @@ import { Product } from '../../products/entities/product.entity';
 import { User } from '../../users/entities/user/user.entity';
 import { Transaction } from './transaction.entity';
 
-// The item is the fulfillment unit: paid ("to ship") → shipped → delivered.
-// Delivery is confirmed by the carrier flow / auto-completion, not by users.
+// The item is the fulfillment unit: processing (paid, waiting for dispatch)
+// → shipped → delivered, then optionally return_requested → returned.
+// Delivery is simulated: DeliverySimulationService moves items along at
+// 11:00 Bangkok time every day; neither sellers nor buyers set these.
 export enum ItemStatus {
   PENDING = 'pending',
-  PAID = 'paid',
+  PROCESSING = 'processing',
   SHIPPED = 'shipped',
   DELIVERED = 'delivered',
   CANCELLED = 'cancelled',
   EXPIRED = 'expired',
+  RETURN_REQUESTED = 'return_requested',
+  RETURNED = 'returned',
 }
 
 @Entity()
 @Index(['transactionId']) // Loading an order's items
 @Index(['productId', 'status']) // Open orders for a listing
 @Index(['sellerId', 'status']) // Seller's orders, by fulfillment status
-@Index(['status', 'shippedAt']) // Auto-delivery sweep of shipped items
+@Index(['status', 'shippedAt']) // Delivery simulation sweep
 export class TransactionItem {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -105,6 +109,14 @@ export class TransactionItem {
     transformer: new ColumnNumericTransformer(),
   })
   refundAmount: number | null;
+
+  // Set when the buyer asks to return a delivered line; the next delivery
+  // simulation run refunds it and puts the listing back on sale
+  @Column({ type: 'timestamp', nullable: true })
+  returnRequestedAt: Date | null;
+
+  @Column({ type: 'varchar', length: 500, nullable: true })
+  returnReason: string | null;
 
   @BeforeInsert()
   @BeforeUpdate()

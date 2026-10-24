@@ -27,8 +27,12 @@ import { CancelReasonDto } from './dto/cancel-reason.dto';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
 import { CreatePaymentIntentDto } from './dto/payment-intent.dto';
 import { TransactionQueryDto } from './dto/transaction-query.dto';
-import { UpdateTransactionItemDto } from './dto/update-transaction-item.dto';
+import { ReturnRequestDto } from './dto/return-request.dto';
 import { UpdateTransactionDto } from './dto/update-transaction.dto';
+import {
+  DeliveryRunResult,
+  DeliverySimulationService,
+} from './delivery-simulation.service';
 import { TransactionService } from './transaction.service';
 
 interface AuthenticatedRequest extends Request {
@@ -38,7 +42,10 @@ interface AuthenticatedRequest extends Request {
 @ApiTags('Transactions')
 @Controller('transaction')
 export class TransactionController {
-  constructor(private readonly transactionService: TransactionService) {}
+  constructor(
+    private readonly transactionService: TransactionService,
+    private readonly deliverySimulationService: DeliverySimulationService,
+  ) {}
 
   // Create transaction (buyer only)
   // POST /transaction
@@ -301,29 +308,51 @@ export class TransactionController {
     );
   }
 
-  // Update transaction item status
-  // PATCH /transaction/item/:itemId
-  @Patch('item/:itemId')
+  // Ask to send a delivered item back (buyer only), within 7 days of
+  // delivery. The next delivery run refunds and restocks it.
+  // POST /transaction/item/:itemId/return
+  @Post('item/:itemId/return')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('JWT-auth')
-  @ApiOperation({ summary: 'Update transaction item status' })
+  @ApiOperation({ summary: 'Request a return of one delivered item (buyer)' })
   @ApiResponse({
-    status: 200,
-    description: 'Transaction item updated successfully',
+    status: 201,
+    description: 'Return requested; returns the order',
   })
+  @ApiResponse({ status: 400, description: 'Item cannot be returned' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Not the buyer' })
   @ApiResponse({ status: 404, description: 'Transaction item not found' })
-  updateTransactionItem(
+  requestReturn(
     @Param('itemId') itemId: string,
-    @Body(ValidationPipe) updateItemDto: UpdateTransactionItemDto,
     @Req() req: AuthenticatedRequest,
+    @Body(ValidationPipe) body: ReturnRequestDto,
   ) {
-    // Use authenticated user ID - only seller can update their items
-    return this.transactionService.updateTransactionItem(
+    return this.transactionService.requestReturn(
       itemId,
       req.user.id,
-      updateItemDto,
+      body.reason,
     );
+  }
+
+  // Run the daily delivery simulation now (admin only), for demos
+  // POST /transaction/delivery/run
+  @Post('delivery/run')
+  @UseGuards(JwtAuthGuard)
+  @Roles(UserRole.ADMIN)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Move every order one delivery step now (admin only)',
+  })
+  @ApiResponse({
+    status: 201,
+    description: 'How many items were delivered, shipped, returned, skipped',
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 409, description: 'A run is already in progress' })
+  runDelivery(): Promise<DeliveryRunResult> {
+    return this.deliverySimulationService.run();
   }
 
   // Payment integration routes

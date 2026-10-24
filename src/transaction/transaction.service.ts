@@ -29,7 +29,6 @@ import { User, UserRole } from '../users/entities/user/user.entity';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
 import { CreatePaymentIntentDto } from './dto/payment-intent.dto';
 import { TransactionQueryDto } from './dto/transaction-query.dto';
-import { UpdateTransactionItemDto } from './dto/update-transaction-item.dto';
 import { UpdateTransactionDto } from './dto/update-transaction.dto';
 import {
   ItemStatus,
@@ -63,8 +62,12 @@ interface CommittedRefund {
   amount: number;
   refundedAt: Date;
   reason?: string;
-  // Lines this refund cancelled; restocked once the refund went through
+  // Lines this refund cancelled or took back as returned; restocked once
+  // the refund went through
   releasedItems: ReleasedItem[];
+  // The status change it made to releasedItems, undone if Stripe refuses
+  // the refund (processing → cancelled when not given)
+  releasedStatus?: { from: ItemStatus; to: ItemStatus };
   // Shipped/delivered lines it marked refunded, status untouched
   stampedItemIds: string[];
   // It moved paymentStatus paid → refunded
@@ -72,6 +75,39 @@ interface CommittedRefund {
   // It overwrote cancellationReason, which held this before
   replacedCancellationReason?: { previous?: string };
 }
+
+// Lines that no longer count toward an order's fulfillment
+const INACTIVE_ITEM_STATUSES = [
+  ItemStatus.CANCELLED,
+  ItemStatus.EXPIRED,
+  ItemStatus.RETURNED,
+];
+// Lines whose goods have reached the buyer (a return request starts from a
+// delivered line and keeps counting as delivered until it is completed)
+const DELIVERED_ITEM_STATUSES = [
+  ItemStatus.DELIVERED,
+  ItemStatus.RETURN_REQUESTED,
+];
+// Lines whose goods have left the seller: a refund only records the money
+// for these, and the order can no longer be cancelled as a whole
+const DISPATCHED_ITEM_STATUSES = [
+  ItemStatus.SHIPPED,
+  ...DELIVERED_ITEM_STATUSES,
+];
+
+// How a single-line refund changes the line: an unshipped one is cancelled,
+// a shipped or delivered one only records the refund (the goods stay with
+// the buyer), and a requested return is closed as returned. Cancelled and
+// returned lines are restocked once the money has gone back.
+type ItemRefundMode = 'cancel' | 'record' | 'return';
+const ITEM_REFUND_MODES: Record<
+  ItemRefundMode,
+  { from: ItemStatus[]; to?: ItemStatus }
+> = {
+  cancel: { from: [ItemStatus.PROCESSING], to: ItemStatus.CANCELLED },
+  record: { from: [ItemStatus.SHIPPED, ItemStatus.DELIVERED] },
+  return: { from: [ItemStatus.RETURN_REQUESTED], to: ItemStatus.RETURNED },
+};
 
 // Statuses in which a payment intent can still be handed to the buyer
 const REUSABLE_INTENT_STATUSES: string[] = [
@@ -93,16 +129,12 @@ export class TransactionService {
   // caps how fast orders can be opened; this caps how many one buyer can
   // hold open at once, which is what makes the lock permanent.
   private static readonly MAX_PENDING_TRANSACTIONS = 3;
+  // How long after delivery the buyer can ask to send a line back
+  static readonly RETURN_WINDOW_DAYS = 7;
 
   private readonly logger = new Logger(TransactionService.name);
   // Platform commission as a fraction (e.g. 0.05 = 5%)
   private readonly commissionRate: number;
-  // Days after shippedAt when an item is auto-marked delivered (fallback
-  // until carrier tracking integration confirms deliveries)
-  private readonly autoDeliverDays: number;
-  // Days after payment a seller has to ship before the item is cancelled
-  // and refunded
-  private readonly shipByDays: number;
   constructor(
     @InjectRepository(Transaction)
     private transactionRepository: Repository<Transaction>,
@@ -124,24 +156,6 @@ export class TransactionService {
       Number.isFinite(configured) && configured >= 0 && configured < 1
         ? configured
         : 0.05;
-
-    const configuredDays = parseInt(
-      this.configService.get<string>('AUTO_DELIVER_DAYS') ?? '',
-      10,
-    );
-    this.autoDeliverDays =
-      Number.isFinite(configuredDays) && configuredDays > 0
-        ? configuredDays
-        : 10;
-
-    const configuredShipBy = parseInt(
-      this.configService.get<string>('SHIP_BY_DAYS') ?? '',
-      10,
-    );
-    this.shipByDays =
-      Number.isFinite(configuredShipBy) && configuredShipBy > 0
-        ? configuredShipBy
-        : 7;
   }
 
   async createTransaction(
@@ -384,14 +398,17 @@ export class TransactionService {
   }
 
   // Fulfillment is derived from items, so filtering on it uses correlated
-  // EXISTS subqueries against transaction_item ("active" = not cancelled or
-  // expired). refundedAt plays no part: a refunded line counts by its
-  // status. Mirrors deriveFulfillmentStatus — keep the two in sync.
+  // EXISTS subqueries against transaction_item ("active" = not cancelled,
+  // expired or returned; a requested return still counts as delivered).
+  // refundedAt plays no part: a refunded line counts by its status. Mirrors
+  // deriveFulfillmentStatus — keep the two in sync.
   private applyFulfillmentFilter(
     queryBuilder: SelectQueryBuilder<Transaction>,
     fulfillmentStatus: FulfillmentStatus,
   ): void {
-    const activeItems = `SELECT 1 FROM transaction_item fi WHERE fi."transactionId" = transaction.id AND fi.status NOT IN ('cancelled', 'expired')`;
+    const activeItems = `SELECT 1 FROM transaction_item fi WHERE fi."transactionId" = transaction.id AND fi.status NOT IN ('cancelled', 'expired', 'returned')`;
+    const delivered = `('delivered', 'return_requested')`;
+    const dispatched = `('shipped', 'delivered', 'return_requested')`;
 
     switch (fulfillmentStatus) {
       case FulfillmentStatus.CANCELLED:
@@ -400,20 +417,22 @@ export class TransactionService {
       case FulfillmentStatus.DELIVERED:
         queryBuilder
           .andWhere(`EXISTS (${activeItems})`)
-          .andWhere(`NOT EXISTS (${activeItems} AND fi.status != 'delivered')`);
+          .andWhere(
+            `NOT EXISTS (${activeItems} AND fi.status NOT IN ${delivered})`,
+          );
         break;
       case FulfillmentStatus.IN_TRANSIT:
         queryBuilder
+          .andWhere(`EXISTS (${activeItems} AND fi.status IN ${dispatched})`)
           .andWhere(
-            `EXISTS (${activeItems} AND fi.status IN ('shipped', 'delivered'))`,
-          )
-          .andWhere(`EXISTS (${activeItems} AND fi.status != 'delivered')`);
+            `EXISTS (${activeItems} AND fi.status NOT IN ${delivered})`,
+          );
         break;
       case FulfillmentStatus.UNFULFILLED:
         queryBuilder
           .andWhere(`EXISTS (${activeItems})`)
           .andWhere(
-            `NOT EXISTS (${activeItems} AND fi.status IN ('shipped', 'delivered'))`,
+            `NOT EXISTS (${activeItems} AND fi.status IN ${dispatched})`,
           );
         break;
     }
@@ -517,12 +536,11 @@ export class TransactionService {
           items?.filter((item) => item.status === ItemStatus.SHIPPED).length ??
           0,
         delivered:
-          items?.filter((item) => item.status === ItemStatus.DELIVERED)
+          items?.filter((item) => DELIVERED_ITEM_STATUSES.includes(item.status))
             .length ?? 0,
         cancelled:
-          items?.filter((item) =>
-            [ItemStatus.CANCELLED, ItemStatus.EXPIRED].includes(item.status),
-          ).length ?? 0,
+          items?.filter((item) => INACTIVE_ITEM_STATUSES.includes(item.status))
+            .length ?? 0,
       },
     } as Transaction;
   }
@@ -565,27 +583,27 @@ export class TransactionService {
 
   // Refunded lines count by their item status, like every other line: an
   // unshipped refund is cancelled (inactive), a shipped or delivered one
-  // keeps counting as shipped/delivered because the goods did move.
-  // Fulfillment follows the goods; refunds are the money track.
+  // keeps counting as shipped/delivered because the goods did move. A
+  // returned line is inactive; one with a return requested is still
+  // delivered. Fulfillment follows the goods; refunds are the money track.
   // Mirrors applyFulfillmentFilter — keep the two in sync
   private deriveFulfillmentStatus(
     items?: TransactionItem[],
   ): FulfillmentStatus {
     const activeItems = (items ?? []).filter(
-      (item) =>
-        ![ItemStatus.CANCELLED, ItemStatus.EXPIRED].includes(item.status),
+      (item) => !INACTIVE_ITEM_STATUSES.includes(item.status),
     );
 
     if (!activeItems.length) {
       return FulfillmentStatus.CANCELLED;
     }
-    if (activeItems.every((item) => item.status === ItemStatus.DELIVERED)) {
+    if (
+      activeItems.every((item) => DELIVERED_ITEM_STATUSES.includes(item.status))
+    ) {
       return FulfillmentStatus.DELIVERED;
     }
     if (
-      activeItems.some((item) =>
-        [ItemStatus.SHIPPED, ItemStatus.DELIVERED].includes(item.status),
-      )
+      activeItems.some((item) => DISPATCHED_ITEM_STATUSES.includes(item.status))
     ) {
       return FulfillmentStatus.IN_TRANSIT;
     }
@@ -712,7 +730,7 @@ export class TransactionService {
     const refundedAt = new Date();
     const releasedItems = await this.updateOpenItems(
       manager,
-      { transactionId, statuses: [ItemStatus.PENDING, ItemStatus.PAID] },
+      { transactionId, statuses: [ItemStatus.PENDING, ItemStatus.PROCESSING] },
       {
         status: ItemStatus.CANCELLED,
         refundedAt,
@@ -728,7 +746,7 @@ export class TransactionService {
         manager,
         {
           transactionId,
-          statuses: [ItemStatus.SHIPPED, ItemStatus.DELIVERED],
+          statuses: DISPATCHED_ITEM_STATUSES,
         },
         { refundedAt, refundAmount: () => '"totalPrice"' },
       );
@@ -768,15 +786,14 @@ export class TransactionService {
     }
   }
 
-  // First half of a single-line refund. The buyer's cancellation and the
-  // ship-by deadline cancel an unshipped line (cancel: true); an admin
-  // refund of a shipped or delivered line only records the refund, since
-  // the goods already left the seller. The last open line closes the order
-  // as refunded. Then settleRefund moves the money.
+  // First half of a single-line refund (see ItemRefundMode for what it does
+  // to the line). The last open line closes the order as refunded. Then
+  // settleRefund moves the money.
   private async refundItem(
     item: TransactionItem,
-    options: { cancel: boolean; reason?: string },
+    options: { mode: ItemRefundMode; reason?: string },
   ): Promise<void> {
+    const { from, to } = ITEM_REFUND_MODES[options.mode];
     const refund = await this.runInTransaction(async (manager) => {
       const current = await this.lockTransaction(manager, item.transactionId);
       if (current?.paymentStatus !== PaymentStatus.PAID) {
@@ -804,17 +821,8 @@ export class TransactionService {
       const refundedAt = new Date();
       const changed = await this.updateOpenItems(
         manager,
-        {
-          itemIds: [item.id],
-          statuses: options.cancel
-            ? [ItemStatus.PAID]
-            : [ItemStatus.SHIPPED, ItemStatus.DELIVERED],
-        },
-        {
-          ...(options.cancel ? { status: ItemStatus.CANCELLED } : {}),
-          refundedAt,
-          refundAmount: amount,
-        },
+        { itemIds: [item.id], statuses: from },
+        { ...(to ? { status: to } : {}), refundedAt, refundAmount: amount },
       );
       if (!changed.length) {
         throw new BadRequestException(
@@ -828,7 +836,7 @@ export class TransactionService {
       const openItems = await manager.count(TransactionItem, {
         where: {
           transactionId: item.transactionId,
-          status: Not(In([ItemStatus.CANCELLED, ItemStatus.EXPIRED])),
+          status: Not(In(INACTIVE_ITEM_STATUSES)),
           refundedAt: IsNull(),
         },
       });
@@ -853,8 +861,9 @@ export class TransactionService {
         amount,
         refundedAt,
         reason: options.reason,
-        releasedItems: options.cancel ? changed : [],
-        stampedItemIds: options.cancel ? [] : [item.id],
+        releasedItems: to ? changed : [],
+        releasedStatus: to ? { from: from[0], to } : undefined,
+        stampedItemIds: to ? [] : [item.id],
         closedOrder: closesOrder,
         replacedCancellationReason: setsReason ? {} : undefined,
       };
@@ -958,9 +967,9 @@ export class TransactionService {
     );
   }
 
-  // Undo a committed refund Stripe refused. Released lines go back to paid
-  // (a paid order's unshipped lines always are) — their stock was never
-  // restored, so there is none to take back.
+  // Undo a committed refund Stripe refused. Released lines go back to the
+  // status they had (processing, or return requested) — their stock was
+  // never restored, so there is none to take back.
   private async revertRefund(
     manager: EntityManager,
     refund: CommittedRefund,
@@ -984,13 +993,17 @@ export class TransactionService {
     });
 
     if (refund.releasedItems.length) {
+      const { from, to } = refund.releasedStatus ?? {
+        from: ItemStatus.PROCESSING,
+        to: ItemStatus.CANCELLED,
+      };
       await manager.update(
         TransactionItem,
         {
           id: In(refund.releasedItems.map((item) => item.id)),
-          status: ItemStatus.CANCELLED,
+          status: to,
         },
-        { status: ItemStatus.PAID, refundedAt: null, refundAmount: null },
+        { status: from, refundedAt: null, refundAmount: null },
       );
     }
     if (refund.stampedItemIds.length) {
@@ -1014,7 +1027,7 @@ export class TransactionService {
     } catch (error) {
       this.logger.error(
         `Items ${items.map((item) => item.id).join(', ')} were refunded and ` +
-          `cancelled but their stock was not restored; restock the listings by hand:`,
+          `taken back but their stock was not restored; restock the listings by hand:`,
         error,
       );
     }
@@ -1080,7 +1093,7 @@ export class TransactionService {
 
     // Items already handed to a courier cannot be silently cancelled
     const hasShippedItems = transaction.items?.some((item) =>
-      [ItemStatus.SHIPPED, ItemStatus.DELIVERED].includes(item.status),
+      [...DISPATCHED_ITEM_STATUSES, ItemStatus.RETURNED].includes(item.status),
     );
     if (hasShippedItems) {
       throw new BadRequestException(
@@ -1099,7 +1112,7 @@ export class TransactionService {
     // refunded on their own) stay as they are
     const cancellable = transaction.items.filter(
       (item) =>
-        [ItemStatus.PENDING, ItemStatus.PAID].includes(item.status) &&
+        [ItemStatus.PENDING, ItemStatus.PROCESSING].includes(item.status) &&
         !item.refundedAt,
     );
 
@@ -1132,7 +1145,10 @@ export class TransactionService {
 
       const changed = await this.updateOpenItems(
         manager,
-        { transactionId: id, statuses: [ItemStatus.PENDING, ItemStatus.PAID] },
+        {
+          transactionId: id,
+          statuses: [ItemStatus.PENDING, ItemStatus.PROCESSING],
+        },
         { status: ItemStatus.CANCELLED },
       );
       this.assertEveryItemChanged(changed, cancellable);
@@ -1155,9 +1171,10 @@ export class TransactionService {
     return this.findOne(id, userId);
   }
 
-  // Buyer cancels one line of a paid order before it ships: the line is
-  // cancelled, its price refunded and its stock restored. Unpaid orders
-  // are cancelled as a whole (DELETE /transaction/:id).
+  // Buyer cancels one line of a paid order before the next delivery run
+  // ships it: the line is cancelled, its price refunded and its stock
+  // restored. Unpaid orders are cancelled as a whole (DELETE
+  // /transaction/:id).
   async cancelTransactionItem(
     itemId: string,
     buyerId: string,
@@ -1183,21 +1200,22 @@ export class TransactionService {
         `Cannot cancel items on a transaction that is ${item.transaction.paymentStatus}`,
       );
     }
-    if (item.status !== ItemStatus.PAID) {
+    if (item.status !== ItemStatus.PROCESSING) {
       throw new BadRequestException(
-        [ItemStatus.SHIPPED, ItemStatus.DELIVERED].includes(item.status)
+        [...DISPATCHED_ITEM_STATUSES, ItemStatus.RETURNED].includes(item.status)
           ? 'Item cannot be cancelled: it has already been shipped'
           : `Item cannot be cancelled while ${item.status}`,
       );
     }
 
-    await this.refundItem(item, { cancel: true, reason });
+    await this.refundItem(item, { mode: 'cancel', reason });
     return this.findOne(item.transactionId, buyerId);
   }
 
   // Admin refund of one line at any stage. An unshipped line is cancelled
   // and restocked; a shipped or delivered one keeps its status (the goods
-  // left the seller) and only records the refund.
+  // left the seller) and only records the refund; a requested return is
+  // completed now instead of at the next delivery run.
   async refundTransactionItem(
     itemId: string,
     adminId: string,
@@ -1218,113 +1236,17 @@ export class TransactionService {
     if (item.refundedAt) {
       throw new BadRequestException('Item has already been refunded');
     }
-    if (
-      ![ItemStatus.PAID, ItemStatus.SHIPPED, ItemStatus.DELIVERED].includes(
-        item.status,
-      )
-    ) {
+    const mode = (Object.keys(ITEM_REFUND_MODES) as ItemRefundMode[]).find(
+      (candidate) => ITEM_REFUND_MODES[candidate].from.includes(item.status),
+    );
+    if (!mode) {
       throw new BadRequestException(
         `Item cannot be refunded while ${item.status}`,
       );
     }
 
-    await this.refundItem(item, {
-      cancel: item.status === ItemStatus.PAID,
-      reason,
-    });
+    await this.refundItem(item, { mode, reason });
     return this.findOne(item.transactionId, adminId, UserRole.ADMIN);
-  }
-
-  async updateTransactionItem(
-    itemId: string,
-    sellerId: string,
-    updateItemDto: UpdateTransactionItemDto,
-  ): Promise<TransactionItem | null> {
-    const item = await this.transactionItemRepository.findOne({
-      where: { id: itemId },
-      relations: ['transaction', 'seller'],
-    });
-
-    if (!item) {
-      throw new NotFoundException('Transaction item not found');
-    }
-
-    // Only the seller can update their items
-    if (item.sellerId !== sellerId) {
-      throw new ForbiddenException('You can only update your own items');
-    }
-
-    // Fulfillment only runs while the money is still in place. An admin
-    // refund leaves items PAID, so without this guard a seller could keep
-    // shipping — and accrue payout — on an order that was already refunded.
-    if (
-      item.transaction &&
-      item.transaction.paymentStatus !== PaymentStatus.PAID
-    ) {
-      throw new BadRequestException(
-        `Cannot update items on a transaction that is ${item.transaction.paymentStatus}`,
-      );
-    }
-
-    // Sellers only hand items to the carrier. DELIVERED is confirmed by the
-    // carrier flow / auto-completion (a seller must not decide their own
-    // payout milestone); cancellations go through the transaction flows.
-    if (updateItemDto.status) {
-      if (updateItemDto.status !== ItemStatus.SHIPPED) {
-        throw new BadRequestException(
-          'Sellers can only mark items as shipped; delivery is confirmed automatically',
-        );
-      }
-      this.validateItemStatusTransition(item.status, updateItemDto.status);
-
-      // A disputed charge can still be reversed by the buyer's bank, so
-      // shipping now risks losing the goods as well as the money. The hold
-      // lasts while the dispute is recorded: charge.dispute.closed is not
-      // handled yet, so an admin resolves the order (e.g. refunds it).
-      if (
-        this.parsePaymentMetadata(item.transaction?.paymentMetadata).dispute
-      ) {
-        throw new BadRequestException(
-          'Shipping is on hold: the payment for this order is disputed',
-        );
-      }
-    }
-
-    // shippedAt is always stamped here, never taken from the request: a
-    // client-supplied timestamp could be backdated past AUTO_DELIVER_DAYS to
-    // make autoDeliverShippedItems close the order immediately.
-    const updateData: QueryDeepPartialEntity<TransactionItem> = {
-      ...updateItemDto,
-    };
-    if (updateItemDto.status === ItemStatus.SHIPPED) {
-      updateData.shippedAt = new Date();
-    }
-
-    // The checks above ran on a read. The write repeats them — the item
-    // still in the status it was validated from, the order still paid — so
-    // a seller acting on a stale page cannot ship an item the buyer just
-    // cancelled or an order an admin just refunded.
-    const updateResult = await this.transactionItemRepository
-      .createQueryBuilder()
-      .update(TransactionItem)
-      .set(updateData)
-      .where('id = :itemId', { itemId })
-      .andWhere('status = :currentStatus', { currentStatus: item.status })
-      .andWhere(
-        `EXISTS (SELECT 1 FROM "transaction" parent WHERE parent.id = "transaction_item"."transactionId" AND parent."paymentStatus" = :paidStatus)`,
-        { paidStatus: PaymentStatus.PAID },
-      )
-      .execute();
-    if (!updateResult.affected) {
-      throw new BadRequestException(
-        'Item can no longer be updated in its current state',
-      );
-    }
-
-    return this.transactionItemRepository.findOne({
-      where: { id: itemId },
-      relations: ['transaction', 'product', 'seller'],
-    });
   }
 
   // Get sale items for a seller with filtering
@@ -1764,7 +1686,7 @@ export class TransactionService {
           manager,
           {
             transactionId: current.id,
-            statuses: [ItemStatus.PENDING, ItemStatus.PAID],
+            statuses: [ItemStatus.PENDING, ItemStatus.PROCESSING],
           },
           {
             status: ItemStatus.CANCELLED,
@@ -1776,7 +1698,7 @@ export class TransactionService {
           manager,
           {
             transactionId: current.id,
-            statuses: [ItemStatus.SHIPPED, ItemStatus.DELIVERED],
+            statuses: DISPATCHED_ITEM_STATUSES,
           },
           { refundedAt, refundAmount: () => '"totalPrice"' },
         );
@@ -1823,10 +1745,9 @@ export class TransactionService {
 
   // charge.dispute.created: the buyer's bank is pulling the charge back.
   // Recorded on the order as paymentMetadata.dispute and logged at error
-  // level for an admin. While it is recorded, sellers cannot mark the
-  // order's items shipped (updateTransactionItem) and the ship-by cron
-  // leaves it alone; charge.dispute.closed is not handled yet, so the hold
-  // stays until an admin resolves the order.
+  // level for an admin. While it is recorded the delivery simulation leaves
+  // the order where it is (isOnHold); charge.dispute.closed is not handled
+  // yet, so the hold stays until an admin resolves the order.
   async recordDispute(dispute: {
     disputeId: string;
     chargeId: string;
@@ -1843,7 +1764,7 @@ export class TransactionService {
       `Payment dispute ${dispute.disputeId} (${dispute.reason}, ${dispute.amount}) ` +
         `opened on payment ${dispute.paymentIntentId}` +
         (transaction
-          ? ` of transaction ${transaction.id}; shipping is on hold`
+          ? ` of transaction ${transaction.id}; delivery is on hold`
           : ', which matches no transaction'),
     );
     if (!transaction) return;
@@ -2038,9 +1959,6 @@ export class TransactionService {
       // Matching the intent keeps the stored id equal to the one that paid,
       // so its webhook is recognised as already applied.
       const paidAt = new Date();
-      const shipByDeadline = new Date(
-        paidAt.getTime() + this.shipByDays * 24 * 60 * 60 * 1000,
-      );
       const updateResult = await queryRunner.manager.update(
         Transaction,
         {
@@ -2051,7 +1969,6 @@ export class TransactionService {
         {
           paymentStatus: PaymentStatus.PAID,
           paidAt,
-          shipByDeadline,
           paymentMetadata: JSON.stringify({
             id: paymentIntent.id,
             amount: paymentIntent.amount,
@@ -2071,7 +1988,7 @@ export class TransactionService {
       await queryRunner.manager.update(
         TransactionItem,
         { transactionId: transaction.id, status: ItemStatus.PENDING },
-        { status: ItemStatus.PAID },
+        { status: ItemStatus.PROCESSING },
       );
 
       await queryRunner.commitTransaction();
@@ -2094,31 +2011,6 @@ export class TransactionService {
     if (transaction.buyerId !== requesterId) {
       throw new ForbiddenException(
         'Only the buyer can perform payment operations for this transaction',
-      );
-    }
-  }
-
-  // Validate item status transitions
-  private validateItemStatusTransition(
-    currentStatus: ItemStatus,
-    newStatus: ItemStatus,
-  ): void {
-    const validTransitions: Record<ItemStatus, ItemStatus[]> = {
-      [ItemStatus.PENDING]: [
-        ItemStatus.PAID,
-        ItemStatus.CANCELLED,
-        ItemStatus.EXPIRED,
-      ],
-      [ItemStatus.PAID]: [ItemStatus.SHIPPED, ItemStatus.CANCELLED],
-      [ItemStatus.SHIPPED]: [ItemStatus.DELIVERED],
-      [ItemStatus.DELIVERED]: [],
-      [ItemStatus.CANCELLED]: [],
-      [ItemStatus.EXPIRED]: [],
-    };
-
-    if (!validTransitions[currentStatus]?.includes(newStatus)) {
-      throw new BadRequestException(
-        `Invalid item status transition from ${currentStatus} to ${newStatus}`,
       );
     }
   }
@@ -2149,7 +2041,8 @@ export class TransactionService {
     // A refunded line (refundedAt set) is not one either: its money went
     // back, even when the order as a whole is still paid.
     const keptPaid = `transaction.paymentStatus = 'paid' AND item.refundedAt IS NULL`;
-    const countsAsSale = `${keptPaid} AND item.status IN ('paid', 'shipped', 'delivered')`;
+    // A requested return still counts until the delivery run refunds it.
+    const countsAsSale = `${keptPaid} AND item.status IN ('processing', 'shipped', 'delivered', 'return_requested')`;
 
     const stats: SellerStatsRaw | undefined =
       await this.transactionItemRepository
@@ -2159,9 +2052,9 @@ export class TransactionService {
           `COUNT(CASE WHEN ${countsAsSale} THEN 1 END) as "totalSales"`,
           `SUM(CASE WHEN ${countsAsSale} THEN item.sellerPayout ELSE 0 END) as "totalRevenue"`,
           `SUM(CASE WHEN ${countsAsSale} THEN item.commissionAmount ELSE 0 END) as "totalCommission"`,
-          // Still needs the seller to act, or is on its way to the buyer
-          `COUNT(CASE WHEN ${keptPaid} AND item.status IN ('paid', 'shipped') THEN 1 END) as "pendingOrders"`,
-          `COUNT(CASE WHEN ${keptPaid} AND item.status = 'delivered' THEN 1 END) as "completedOrders"`,
+          // Waiting for the next delivery run, or on its way to the buyer
+          `COUNT(CASE WHEN ${keptPaid} AND item.status IN ('processing', 'shipped') THEN 1 END) as "pendingOrders"`,
+          `COUNT(CASE WHEN ${keptPaid} AND item.status IN ('delivered', 'return_requested') THEN 1 END) as "completedOrders"`,
         ])
         .where('item.sellerId = :sellerId', { sellerId })
         .getRawOne();
@@ -2203,10 +2096,10 @@ export class TransactionService {
     // Aliases must be quoted so Postgres keeps the camelCase keys; only
     // money that actually changed hands counts toward totalSpent, net of
     // what was refunded on orders that are still paid. Order
-    // completion is derived from the items (all active items delivered),
-    // hence the correlated EXISTS subqueries.
-    const notDelivered = `SELECT 1 FROM transaction_item bi WHERE bi."transactionId" = transaction.id AND bi.status NOT IN ('cancelled', 'expired', 'delivered')`;
-    const anyDelivered = `SELECT 1 FROM transaction_item bd WHERE bd."transactionId" = transaction.id AND bd.status = 'delivered'`;
+    // completion is derived from the items (all active items delivered, as
+    // in deriveFulfillmentStatus), hence the correlated EXISTS subqueries.
+    const notDelivered = `SELECT 1 FROM transaction_item bi WHERE bi."transactionId" = transaction.id AND bi.status NOT IN ('cancelled', 'expired', 'returned', 'delivered', 'return_requested')`;
+    const anyDelivered = `SELECT 1 FROM transaction_item bd WHERE bd."transactionId" = transaction.id AND bd.status IN ('delivered', 'return_requested')`;
 
     const stats: BuyerStatsRaw | undefined = await this.transactionRepository
       .createQueryBuilder('transaction')
@@ -2479,87 +2372,92 @@ export class TransactionService {
     }
   }
 
-  // Fallback delivery confirmation: until carrier tracking integration
-  // reports deliveries, items shipped more than AUTO_DELIVER_DAYS ago are
-  // assumed delivered so orders cannot sit in transit forever.
-  @Cron(CronExpression.EVERY_HOUR)
-  async autoDeliverShippedItems() {
-    const cutoff = new Date(
-      Date.now() - this.autoDeliverDays * 24 * 60 * 60 * 1000,
-    );
-
-    try {
-      const result = await this.transactionItemRepository.update(
-        { status: ItemStatus.SHIPPED, shippedAt: LessThan(cutoff) },
-        { status: ItemStatus.DELIVERED, deliveredAt: new Date() },
-      );
-
-      if (result.affected) {
-        this.logger.log(
-          `Auto-delivered ${result.affected} item(s) shipped more than ${this.autoDeliverDays} days ago`,
-        );
-      }
-    } catch (error) {
-      this.logger.error('Error auto-delivering shipped items:', error);
+  // Buyer asks to send a delivered line back, within RETURN_WINDOW_DAYS of
+  // delivery. Approval is automatic: the next delivery run refunds the line
+  // and puts the listing back on sale (completeReturn).
+  async requestReturn(
+    itemId: string,
+    buyerId: string,
+    reason: string,
+  ): Promise<Transaction> {
+    const item = await this.transactionItemRepository.findOne({
+      where: { id: itemId },
+      relations: ['transaction'],
+    });
+    if (!item) {
+      throw new NotFoundException('Transaction item not found');
     }
+    if (item.transaction.buyerId !== buyerId) {
+      throw new ForbiddenException('Only the buyer can return this item');
+    }
+    if (item.status !== ItemStatus.DELIVERED) {
+      throw new BadRequestException(
+        item.status === ItemStatus.RETURN_REQUESTED
+          ? 'A return has already been requested for this item'
+          : `Item cannot be returned while ${item.status}`,
+      );
+    }
+    if (item.refundedAt) {
+      throw new BadRequestException('Item has already been refunded');
+    }
+    if (this.isOnHold(item.transaction)) {
+      throw new BadRequestException(
+        'Returns are on hold: the payment for this order is disputed',
+      );
+    }
+    const windowCloses =
+      new Date(item.deliveredAt).getTime() +
+      TransactionService.RETURN_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+    if (Date.now() > windowCloses) {
+      throw new BadRequestException(
+        `Items can only be returned within ${TransactionService.RETURN_WINDOW_DAYS} days of delivery`,
+      );
+    }
+
+    // Guarded on the state checked above, so a refund that landed in
+    // between is not followed by a second one for the same line
+    const result = await this.transactionItemRepository.update(
+      { id: item.id, status: ItemStatus.DELIVERED, refundedAt: IsNull() },
+      {
+        status: ItemStatus.RETURN_REQUESTED,
+        returnRequestedAt: new Date(),
+        returnReason: reason.trim(),
+      },
+    );
+    if (!result.affected) {
+      throw new BadRequestException(
+        'Item can no longer be returned in its current state',
+      );
+    }
+    return this.findOne(item.transactionId, buyerId);
   }
 
-  // Ship-by deadline: a line still unshipped after its order's
-  // shipByDeadline (stamped at payment, SHIP_BY_DAYS later) is cancelled and
-  // refunded through the same path as the buyer's item cancellation, so a
-  // seller who never ships cannot sit on the buyer's money. Orders paid
-  // before the rule existed have no deadline and are never touched. Never
-  // throws; one item failing does not stop the rest.
-  @Cron(CronExpression.EVERY_HOUR)
-  async cancelOverdueItems(): Promise<void> {
-    let overdue: TransactionItem[];
-    try {
-      overdue = await this.transactionItemRepository.find({
-        where: {
-          status: ItemStatus.PAID,
-          refundedAt: IsNull(),
-          transaction: {
-            paymentStatus: PaymentStatus.PAID,
-            // LessThan never matches NULL, so pre-rule orders are skipped
-            shipByDeadline: LessThan(new Date()),
-          },
-        },
-        relations: ['transaction'],
+  // Delivery simulation: the goods of a requested return are back with the
+  // seller, so the line is refunded, marked returned and restocked. A line
+  // the whole-order refund (or a refund in Stripe) already paid back only
+  // needs the status and the stock.
+  async completeReturn(item: TransactionItem): Promise<void> {
+    if (!item.refundedAt) {
+      await this.refundItem(item, {
+        mode: 'return',
+        reason: 'Returned by the buyer',
       });
-    } catch (error) {
-      this.logger.error(
-        'Error finding items past the ship-by deadline:',
-        error,
-      );
       return;
     }
 
-    let cancelled = 0;
-    for (const item of overdue) {
-      // A disputed order is on hold for an admin, not for the cron
-      if (
-        this.parsePaymentMetadata(item.transaction?.paymentMetadata).dispute
-      ) {
-        continue;
-      }
-      try {
-        await this.refundItem(item, {
-          cancel: true,
-          reason: `Not shipped within ${this.shipByDays} days`,
-        });
-        cancelled++;
-      } catch (error) {
-        this.logger.error(
-          `Could not cancel item ${item.id} past its ship-by deadline:`,
-          error,
-        );
-      }
+    const result = await this.transactionItemRepository.update(
+      { id: item.id, status: ItemStatus.RETURN_REQUESTED },
+      { status: ItemStatus.RETURNED },
+    );
+    if (result.affected) {
+      await this.restockRefundedItems([item]);
     }
+  }
 
-    if (cancelled) {
-      this.logger.log(
-        `Cancelled and refunded ${cancelled} item(s) not shipped within ${this.shipByDays} days`,
-      );
-    }
+  // A disputed charge can still be pulled back by the buyer's bank, and
+  // Stripe refuses refunds on it, so the delivery simulation leaves the
+  // order alone until an admin resolves it
+  isOnHold(transaction?: Transaction): boolean {
+    return !!this.parsePaymentMetadata(transaction?.paymentMetadata).dispute;
   }
 }

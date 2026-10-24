@@ -86,12 +86,6 @@ export class Transaction {
   @Column({ type: 'timestamp', nullable: true })
   paidAt: Date | null;
 
-  // Unshipped items are cancelled and refunded after this (paidAt +
-  // SHIP_BY_DAYS, stamped at payment). Null on orders paid before the rule
-  // existed, which the ship-by cron therefore never touches.
-  @Column({ type: 'timestamp', nullable: true })
-  shipByDeadline: Date | null;
-
   // Response-only fields, derived from items by TransactionService — not
   // persisted (no column decorators)
   fulfillmentStatus?: FulfillmentStatus;

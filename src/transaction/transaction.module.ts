@@ -1,5 +1,6 @@
 import { Module, forwardRef } from '@nestjs/common';
 import { TransactionService } from './transaction.service';
+import { DeliverySimulationService } from './delivery-simulation.service';
 import { TransactionController } from './transaction.controller';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { Transaction } from './entities/transaction.entity';
@@ -16,7 +17,7 @@ import { StripeModule } from 'src/stripe/stripe.module';
     forwardRef(() => StripeModule),
   ],
   controllers: [TransactionController],
-  providers: [TransactionService],
+  providers: [TransactionService, DeliverySimulationService],
   exports: [TransactionService],
 })
 export class TransactionModule {}
