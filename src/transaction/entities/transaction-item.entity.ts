@@ -3,6 +3,7 @@ import {
   BeforeUpdate,
   Column,
   Entity,
+  Index,
   ManyToOne,
   PrimaryGeneratedColumn,
 } from 'typeorm';
@@ -11,18 +12,26 @@ import { Product } from '../../products/entities/product.entity';
 import { User } from '../../users/entities/user/user.entity';
 import { Transaction } from './transaction.entity';
 
-// The item is the fulfillment unit: paid ("to ship") → shipped → delivered.
-// Delivery is confirmed by the carrier flow / auto-completion, not by users.
+// The item is the fulfillment unit: processing (paid, waiting for dispatch)
+// → shipped → delivered, then optionally return_requested → returned.
+// Delivery is simulated: DeliverySimulationService moves items along at
+// 11:00 Bangkok time every day; neither sellers nor buyers set these.
 export enum ItemStatus {
   PENDING = 'pending',
-  PAID = 'paid',
+  PROCESSING = 'processing',
   SHIPPED = 'shipped',
   DELIVERED = 'delivered',
   CANCELLED = 'cancelled',
   EXPIRED = 'expired',
+  RETURN_REQUESTED = 'return_requested',
+  RETURNED = 'returned',
 }
 
 @Entity()
+@Index(['transactionId']) // Loading an order's items
+@Index(['productId', 'status']) // Open orders for a listing
+@Index(['sellerId', 'status']) // Seller's orders, by fulfillment status
+@Index(['status', 'shippedAt']) // Delivery simulation sweep
 export class TransactionItem {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -86,6 +95,33 @@ export class TransactionItem {
 
   @Column({ type: 'timestamp', nullable: true })
   deliveredAt: Date;
+
+  // Money returned to the buyer for this line, by an item refund or a
+  // whole-order refund. An unshipped line is cancelled as well; a shipped or
+  // delivered one keeps its status, because the goods already left the
+  // seller. refundedAt is the marker: refundAmount reads as NaN when null
+  // (ColumnNumericTransformer parses null too).
+  @Column({ type: 'timestamp', nullable: true })
+  refundedAt: Date | null;
+
+  @Column('numeric', {
+    nullable: true,
+    transformer: new ColumnNumericTransformer(),
+  })
+  refundAmount: number | null;
+
+  // Set when the buyer asks to return a delivered line; the next delivery
+  // simulation run refunds it and puts the listing back on sale
+  @Column({ type: 'timestamp', nullable: true })
+  returnRequestedAt: Date | null;
+
+  @Column({ type: 'varchar', length: 500, nullable: true })
+  returnReason: string | null;
+
+  // When the seller's payout (sellerPayout) was released: the delivery run
+  // sets it once the return window has closed. Simulated; no money moves.
+  @Column({ type: 'timestamp', nullable: true })
+  paidOutAt: Date | null;
 
   @BeforeInsert()
   @BeforeUpdate()

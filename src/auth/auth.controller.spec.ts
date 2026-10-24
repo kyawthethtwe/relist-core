@@ -54,6 +54,7 @@ describe('AuthController', () => {
   let controller: AuthController;
   let authService: {
     login: jest.Mock;
+    demoLogin: jest.Mock;
     register: jest.Mock;
     refreshToken: jest.Mock;
     logout: jest.Mock;
@@ -61,10 +62,14 @@ describe('AuthController', () => {
     resetPassword: jest.Mock;
   };
   let usersService: { getMe: jest.Mock };
+  // Read by ConfigService.get at call time, so a test can switch to production
+  let nodeEnv: string;
 
   beforeEach(async () => {
+    nodeEnv = 'test';
     authService = {
       login: jest.fn(),
+      demoLogin: jest.fn(),
       register: jest.fn(),
       refreshToken: jest.fn(),
       logout: jest.fn(),
@@ -78,7 +83,7 @@ describe('AuthController', () => {
     const configService = {
       get: jest.fn((key: string) => {
         const map: Record<string, string> = {
-          NODE_ENV: 'test',
+          NODE_ENV: nodeEnv,
           JWT_EXPIRES_IN: '15m',
           REFRESH_TOKEN_EXPIRES_IN: '7d',
         };
@@ -164,15 +169,40 @@ describe('AuthController', () => {
     });
   });
 
-  it('register delegates to service and sets auth cookies', async () => {
+  it('demoLogin signs in as the chosen role and sets auth cookies', async () => {
+    const res = makeResponse();
+    authService.demoLogin.mockResolvedValue({
+      access_token: 'demo-access',
+      refresh_token: 'demo-refresh',
+      user: { id: 'buyer-1', role: UserRole.USER },
+    });
+
+    const result = await controller.demoLogin(
+      { role: 'buyer' },
+      res as unknown as Response,
+    );
+
+    expect(authService.demoLogin).toHaveBeenCalledWith('buyer');
+    expect(res.cookie).toHaveBeenCalledWith(
+      'access_token',
+      'demo-access',
+      expect.objectContaining({ httpOnly: true }),
+    );
+    expect(res.cookie).toHaveBeenCalledWith(
+      'refresh_token',
+      'demo-refresh',
+      expect.objectContaining({ httpOnly: true }),
+    );
+    expect(result).toEqual({ user: { id: 'buyer-1', role: UserRole.USER } });
+  });
+
+  // The frontend proxies the API under its own origin, so the cookies are
+  // first-party: Lax keeps them off cross-site form posts (CSRF)
+  it('sets Secure, SameSite=Lax, httpOnly cookies in production', async () => {
+    nodeEnv = 'production';
     const user = makeUser();
     const res = makeResponse();
-    const dto: RegisterDto = {
-      email: user.email,
-      password: 'Strong1!',
-      name: user.name,
-    };
-    authService.register.mockResolvedValue({
+    authService.login.mockResolvedValue({
       access_token: 'access-token',
       refresh_token: 'refresh-token',
       user: {
@@ -183,26 +213,47 @@ describe('AuthController', () => {
       },
     });
 
-    const result = await controller.register(dto, res as unknown as Response);
+    await controller.login(
+      { user } as never,
+      { email: user.email, password: 'Strong1!' } as LoginDto,
+      res as unknown as Response,
+    );
+
+    for (const name of ['access_token', 'refresh_token']) {
+      expect(res.cookie).toHaveBeenCalledWith(
+        name,
+        expect.any(String),
+        expect.objectContaining({
+          httpOnly: true,
+          secure: true,
+          sameSite: 'lax',
+          path: '/',
+        }),
+      );
+    }
+  });
+
+  // The account is pending until the emailed link is opened, so signing
+  // up starts no session
+  it('register starts a pending signup and sets no cookies', async () => {
+    const user = makeUser();
+    const dto: RegisterDto = {
+      email: user.email,
+      password: 'Strong1!',
+      name: user.name,
+    };
+    authService.register.mockResolvedValue({ email: user.email });
+
+    const result = await controller.register(dto);
 
     expect(authService.register).toHaveBeenCalledWith(
       dto.email,
       dto.password,
       dto.name,
     );
-    expect(res.cookie.mock.calls).toEqual(
-      expect.arrayContaining([
-        ['access_token', 'access-token', expect.any(Object)],
-        ['refresh_token', 'refresh-token', expect.any(Object)],
-      ]),
-    );
     expect(result).toEqual({
-      user: {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        role: user.role,
-      },
+      message: 'Check your email to finish creating your account',
+      email: user.email,
     });
   });
 
@@ -354,5 +405,58 @@ describe('AuthController', () => {
       'Strong1!',
     );
     expect(result).toEqual({ message: 'Password has been reset successfully' });
+  });
+
+  describe('cookie lifetime', () => {
+    const buildWith = (values: Record<string, string>) =>
+      new AuthController(
+        authService as unknown as AuthService,
+        { get: (key: string) => values[key] } as unknown as ConfigService,
+        usersService as unknown as UsersService,
+      );
+    const cookieMaxAges = async (controllerUnderTest: AuthController) => {
+      const res = makeResponse();
+      authService.refreshToken.mockResolvedValue({
+        access_token: 'access-token',
+        refresh_token: 'refresh-token',
+      });
+      await controllerUnderTest.refreshToken(
+        {} as Request,
+        { refresh_token: 'refresh-token' } as RefreshTokenDto,
+        res as unknown as Response,
+      );
+      return (
+        res.cookie.mock.calls as [string, string, { maxAge: number }][]
+      ).map(([, , options]) => options.maxAge);
+    };
+
+    it('defaults to 7 days when REFRESH_TOKEN_EXPIRES_IN is unset', async () => {
+      await expect(cookieMaxAges(buildWith({}))).resolves.toEqual([
+        7 * 24 * 60 * 60 * 1000,
+        7 * 24 * 60 * 60 * 1000,
+      ]);
+    });
+
+    // The old parser knew only s/m/h/d and silently fell back to 7 days,
+    // so the cookie expired three weeks before the refresh token inside it
+    it('follows longhand durations such as "30 days"', async () => {
+      await expect(
+        cookieMaxAges(buildWith({ REFRESH_TOKEN_EXPIRES_IN: '30 days' })),
+      ).resolves.toEqual([30 * 24 * 60 * 60 * 1000, 30 * 24 * 60 * 60 * 1000]);
+    });
+
+    // jsonwebtoken reads a numeric string as milliseconds; the old parser
+    // read it as seconds and made the cookie last 1000 times longer
+    it('reads a bare number as milliseconds, like the JWT does', async () => {
+      await expect(
+        cookieMaxAges(buildWith({ REFRESH_TOKEN_EXPIRES_IN: '3600000' })),
+      ).resolves.toEqual([3_600_000, 3_600_000]);
+    });
+
+    it('refuses to start with an unparseable lifetime', () => {
+      expect(() => buildWith({ REFRESH_TOKEN_EXPIRES_IN: 'a week' })).toThrow(
+        /^REFRESH_TOKEN_EXPIRES_IN must be a duration/,
+      );
+    });
   });
 });

@@ -3,6 +3,7 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -18,6 +19,7 @@ import {
   UserRole,
 } from '../users/entities/user/user.entity';
 import { AuthService } from './auth.service';
+import { EmailVerificationService } from './email-verification.service';
 
 const makeUser = (overrides: Partial<User> = {}): User =>
   ({
@@ -49,13 +51,15 @@ describe('AuthService', () => {
   let usersService: {
     findByEmail: jest.Mock;
     findByEmailWithPassword: jest.Mock;
-    create: jest.Mock;
+    createPendingAccount: jest.Mock;
     findById: jest.Mock;
     updatePassword: jest.Mock;
+    clearPendingEmailChange: jest.Mock;
   };
   let jwtService: { sign: jest.Mock; verifyAsync: jest.Mock };
   let configService: { get: jest.Mock };
   let emailService: { sendEmail: jest.Mock };
+  let emailVerificationService: { sendVerificationEmail: jest.Mock };
   let cacheManager: {
     get: jest.Mock;
     set: jest.Mock;
@@ -66,9 +70,10 @@ describe('AuthService', () => {
     usersService = {
       findByEmail: jest.fn(),
       findByEmailWithPassword: jest.fn(),
-      create: jest.fn(),
+      createPendingAccount: jest.fn(),
       findById: jest.fn(),
       updatePassword: jest.fn(),
+      clearPendingEmailChange: jest.fn().mockResolvedValue(undefined),
     };
 
     jwtService = {
@@ -93,6 +98,10 @@ describe('AuthService', () => {
       sendEmail: jest.fn().mockResolvedValue(undefined),
     };
 
+    emailVerificationService = {
+      sendVerificationEmail: jest.fn().mockResolvedValue(undefined),
+    };
+
     cacheManager = {
       get: jest.fn(),
       set: jest.fn().mockResolvedValue(undefined),
@@ -107,6 +116,10 @@ describe('AuthService', () => {
         { provide: ConfigService, useValue: configService },
         { provide: EmailService, useValue: emailService },
         { provide: CACHE_MANAGER, useValue: cacheManager as unknown as Cache },
+        {
+          provide: EmailVerificationService,
+          useValue: emailVerificationService,
+        },
       ],
     }).compile();
 
@@ -133,7 +146,7 @@ describe('AuthService', () => {
     it('returns user without password and resets attempts on valid credentials', async () => {
       const password = 'Strong1!';
       const hashed = await bcrypt.hash(password, 10);
-      const user = makeUser({ password: hashed });
+      const user = makeUser({ password: hashed, emailVerifiedAt: new Date() });
       cacheManager.get.mockResolvedValue(0);
       usersService.findByEmailWithPassword.mockResolvedValue(user);
 
@@ -153,6 +166,27 @@ describe('AuthService', () => {
       );
     });
 
+    // A pending signup isn't an account yet: the right password fails the
+    // same way a wrong one does, and counts toward the lockout
+    it('treats an unverified signup like a wrong password', async () => {
+      const user = makeUser({
+        password: await bcrypt.hash('Strong1!', 10),
+        emailVerifiedAt: null,
+      });
+      cacheManager.get.mockResolvedValueOnce(0).mockResolvedValueOnce(0);
+      usersService.findByEmailWithPassword.mockResolvedValue(user);
+
+      const result = await service.validateUser(user.email, 'Strong1!');
+
+      expect(result).toBeNull();
+      expect(cacheManager.set).toHaveBeenCalledWith(
+        `login_attempts:${user.email}`,
+        1,
+        15 * 60 * 1000,
+      );
+      expect(cacheManager.del).not.toHaveBeenCalled();
+    });
+
     it('increments login attempts and returns null on invalid credentials', async () => {
       const user = makeUser({ password: await bcrypt.hash('Strong1!', 10) });
       cacheManager.get.mockResolvedValueOnce(0).mockResolvedValueOnce(0);
@@ -165,6 +199,59 @@ describe('AuthService', () => {
         `login_attempts:${user.email}`,
         1,
         15 * 60 * 1000,
+      );
+    });
+  });
+
+  describe('demoLogin', () => {
+    const enableDemoLogin = () => {
+      const settings = configService.get.getMockImplementation() as (
+        key: string,
+      ) => string | undefined;
+      configService.get.mockImplementation((key: string) =>
+        key === 'DEMO_LOGIN_ENABLED' ? 'true' : settings(key),
+      );
+    };
+
+    // Off by default: anyone could act as the seeded admin
+    it('reads as a missing route unless DEMO_LOGIN_ENABLED is true', async () => {
+      await expect(service.demoLogin('admin')).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(usersService.findByEmail).not.toHaveBeenCalled();
+    });
+
+    it('starts a session for the seeded account of that role', async () => {
+      enableDemoLogin();
+      const seller = makeUser({ id: 'seller-1', email: 'seller1@revibe.dev' });
+      usersService.findByEmail.mockResolvedValue(seller);
+
+      const result = await service.demoLogin('seller');
+
+      expect(usersService.findByEmail).toHaveBeenCalledWith(
+        'seller1@revibe.dev',
+      );
+      expect(cacheManager.set).toHaveBeenCalledWith(
+        expect.stringMatching(/^refresh_token:seller-1:/),
+        expect.any(String),
+        expect.any(Number),
+      );
+      expect(result.user).toEqual(
+        expect.objectContaining({
+          id: 'seller-1',
+          email: 'seller1@revibe.dev',
+        }),
+      );
+    });
+
+    it('says so when the seed has not created the account', async () => {
+      enableDemoLogin();
+      usersService.findByEmail.mockResolvedValue(null);
+
+      await expect(service.demoLogin('buyer')).rejects.toThrow(
+        new NotFoundException(
+          'The demo buyer account does not exist; run the seed',
+        ),
       );
     });
   });
@@ -196,6 +283,7 @@ describe('AuthService', () => {
           phone: user.phone,
           avatarUrl: user.avatarUrl,
           address: user.address,
+          emailVerifiedAt: null,
         },
       });
     });
@@ -437,55 +525,57 @@ describe('AuthService', () => {
   });
 
   describe('register', () => {
-    it('throws when email already exists', async () => {
-      usersService.findByEmail.mockResolvedValue(makeUser());
+    it('passes on the conflict for an address a verified account has', async () => {
+      usersService.createPendingAccount.mockRejectedValue(
+        new ConflictException('User already exists'),
+      );
 
       await expect(
         service.register('user@test.com', 'Strong1!', 'User'),
       ).rejects.toThrow(new ConflictException('User already exists'));
+      expect(
+        emailVerificationService.sendVerificationEmail,
+      ).not.toHaveBeenCalled();
     });
 
     it('throws when password is weak', async () => {
-      usersService.findByEmail.mockResolvedValue(null);
-
       await expect(
         service.register('user@test.com', 'weak', 'User'),
       ).rejects.toThrow(BadRequestException);
+      expect(usersService.createPendingAccount).not.toHaveBeenCalled();
     });
 
-    it('creates user, logs in, and triggers welcome email without blocking register', async () => {
-      const user = makeUser();
-      usersService.findByEmail.mockResolvedValue(null);
-      usersService.create.mockResolvedValue(user);
-      const loginSpy = jest.spyOn(service, 'login').mockResolvedValue({
-        access_token: 'access-token',
-        refresh_token: 'refresh-token',
-        user: {
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          role: user.role,
-          phone: user.phone,
-          avatarUrl: user.avatarUrl,
-          address: user.address,
-        },
-      });
+    it('saves a pending account and emails its link, with no session', async () => {
+      const user = makeUser({ emailVerifiedAt: null });
+      usersService.createPendingAccount.mockResolvedValue(user);
+      const loginSpy = jest.spyOn(service, 'login');
 
       const result = await service.register(user.email, 'Strong1!', user.name);
 
-      expect(usersService.create).toHaveBeenCalledWith(
+      expect(usersService.createPendingAccount).toHaveBeenCalledWith(
         user.email,
         'Strong1!',
         user.name,
       );
-      expect(loginSpy).toHaveBeenCalledWith(user);
-      expect(emailService.sendEmail).toHaveBeenCalledWith(
-        expect.objectContaining({
-          to: user.email,
-          subject: 'Welcome to Second-Hand Exchange',
-        }),
+      expect(
+        emailVerificationService.sendVerificationEmail,
+      ).toHaveBeenCalledWith(user);
+      expect(loginSpy).not.toHaveBeenCalled();
+      expect(cacheManager.set).not.toHaveBeenCalled();
+      expect(result).toEqual({ email: user.email });
+    });
+
+    // Without the email the signup can't be completed, so the person has to
+    // hear that it failed
+    it('fails when the link email cannot be sent', async () => {
+      usersService.createPendingAccount.mockResolvedValue(makeUser());
+      emailVerificationService.sendVerificationEmail.mockRejectedValue(
+        new ServiceUnavailableException('Email service is not configured'),
       );
-      expect(result.user.email).toBe(user.email);
+
+      await expect(
+        service.register('user@test.com', 'Strong1!', 'User'),
+      ).rejects.toThrow(ServiceUnavailableException);
     });
   });
 
@@ -538,8 +628,19 @@ describe('AuthService', () => {
       expect(emailService.sendEmail).not.toHaveBeenCalled();
     });
 
+    // Otherwise a reset would be a way round the signup link
+    it('does nothing for a signup that was never verified', async () => {
+      usersService.findByEmail.mockResolvedValue(
+        makeUser({ emailVerifiedAt: null }),
+      );
+
+      await service.requestPasswordReset('user@test.com');
+      expect(cacheManager.set).not.toHaveBeenCalled();
+      expect(emailService.sendEmail).not.toHaveBeenCalled();
+    });
+
     it('stores hashed reset token and sends reset link when user exists', async () => {
-      const user = makeUser();
+      const user = makeUser({ emailVerifiedAt: new Date() });
       usersService.findByEmail.mockResolvedValue(user);
 
       await service.requestPasswordReset(user.email);
@@ -559,13 +660,15 @@ describe('AuthService', () => {
         { to: string; subject: string; html: string },
       ];
       expect(payload.to).toBe(user.email);
-      expect(payload.subject).toBe('Reset your ReVibe password');
+      expect(payload.subject).toBe('Reset your Relist password');
       expect(payload.html).toContain('/auth/reset-password?token=');
       expect(payload.html).toContain(`email=${encodeURIComponent(user.email)}`);
     });
 
     it('falls back to showing token text when APP_URL is unavailable', async () => {
-      usersService.findByEmail.mockResolvedValue(makeUser());
+      usersService.findByEmail.mockResolvedValue(
+        makeUser({ emailVerifiedAt: new Date() }),
+      );
       configService.get.mockImplementation((key: string) => {
         const map: Record<string, string | undefined> = {
           JWT_SECRET: 'jwt-secret',
@@ -658,6 +761,20 @@ describe('AuthService', () => {
       expect(revokedAt).toBeGreaterThanOrEqual(before);
       expect(ttl).toBe(2 * 7 * 24 * 60 * 60 * 1000);
     });
+
+    // The email-change notice tells the owner to reset their password if
+    // they didn't ask for the change, so the reset must actually stop it
+    it('cancels a pending email change', async () => {
+      const user = makeUser();
+      usersService.findByEmail.mockResolvedValue(user);
+      cacheManager.get.mockResolvedValue(await bcrypt.hash('token-123', 10));
+
+      await service.resetPassword(user.email, 'token-123', 'Strong1!');
+
+      expect(usersService.clearPendingEmailChange).toHaveBeenCalledWith(
+        user.id,
+      );
+    });
   });
 
   describe('validateToken', () => {
@@ -682,6 +799,15 @@ describe('AuthService', () => {
         { get: (key: string) => secrets[key] } as unknown as ConfigService,
         emailService as unknown as EmailService,
         cacheManager as unknown as Cache,
+        emailVerificationService as unknown as EmailVerificationService,
+      );
+    const secrets = {
+      JWT_SECRET: 'jwt-secret',
+      JWT_REFRESH_SECRET: 'jwt-refresh-secret',
+    };
+    const signedExpiresIn = () =>
+      (jwtService.sign.mock.calls as [unknown, { expiresIn: unknown }][]).map(
+        ([, options]) => options.expiresIn,
       );
 
     it('refuses to start without a refresh secret', () => {
@@ -694,6 +820,61 @@ describe('AuthService', () => {
       expect(() =>
         buildWith({ JWT_SECRET: 'same', JWT_REFRESH_SECRET: 'same' }),
       ).toThrow('JWT_REFRESH_SECRET must be different from JWT_SECRET');
+    });
+
+    // Unset used to reach jsonwebtoken as expiresIn: undefined, which threw
+    // on every login and refresh
+    it('signs with 15m / 7d lifetimes when neither variable is set', async () => {
+      await buildWith(secrets).login(makeUser());
+
+      expect(signedExpiresIn()).toEqual([15 * 60, 7 * 24 * 60 * 60]);
+      expect(cacheManager.set).toHaveBeenCalledWith(
+        expect.stringMatching(/^refresh_token:/),
+        'signed-token',
+        7 * 24 * 60 * 60 * 1000,
+      );
+    });
+
+    // The old cache-TTL parser fell back to 7 days for these while the JWT
+    // itself honoured them
+    it('gives the JWT and the cache TTL the same lifetime for longhand units', async () => {
+      await buildWith({
+        ...secrets,
+        JWT_EXPIRES_IN: '1 hour',
+        REFRESH_TOKEN_EXPIRES_IN: '30 days',
+      }).login(makeUser());
+
+      expect(signedExpiresIn()).toEqual([60 * 60, 30 * 24 * 60 * 60]);
+      expect(cacheManager.set).toHaveBeenCalledWith(
+        expect.any(String),
+        'signed-token',
+        30 * 24 * 60 * 60 * 1000,
+      );
+    });
+
+    it('reads a bare number as milliseconds, as jsonwebtoken does', async () => {
+      await buildWith({
+        ...secrets,
+        REFRESH_TOKEN_EXPIRES_IN: '86400000',
+      }).login(makeUser());
+
+      expect(signedExpiresIn()[1]).toBe(24 * 60 * 60);
+      expect(cacheManager.set).toHaveBeenCalledWith(
+        expect.any(String),
+        'signed-token',
+        86_400_000,
+      );
+    });
+
+    it('refuses to start with a lifetime it cannot parse', () => {
+      expect(() =>
+        buildWith({ ...secrets, REFRESH_TOKEN_EXPIRES_IN: 'one week' }),
+      ).toThrow(
+        "REFRESH_TOKEN_EXPIRES_IN must be a duration such as '15m', '7d' or '30 days' (got 'one week')",
+      );
+      expect(() => buildWith({ ...secrets, JWT_EXPIRES_IN: '900' })).toThrow(
+        /JWT_EXPIRES_IN is '900', which is 900 ms/,
+      );
     });
   });
 });
@@ -708,7 +889,7 @@ describe('AuthService sessions (real JwtService and cache)', () => {
     REFRESH_TOKEN_EXPIRES_IN: '7d',
     APP_URL: 'http://localhost:3000',
   };
-  const user = makeUser();
+  const user = makeUser({ emailVerifiedAt: new Date() });
   let service: AuthService;
   let emailService: { sendEmail: jest.Mock };
   let now: number;
@@ -728,11 +909,15 @@ describe('AuthService sessions (real JwtService and cache)', () => {
         findById: jest.fn().mockResolvedValue(user),
         findByEmail: jest.fn().mockResolvedValue(user),
         updatePassword: jest.fn().mockResolvedValue(undefined),
+        clearPendingEmailChange: jest.fn().mockResolvedValue(undefined),
       } as unknown as UsersService,
       new JwtService({ secret: config.JWT_SECRET }),
       { get: (key: string) => config[key] } as unknown as ConfigService,
       emailService as unknown as EmailService,
       createCache(),
+      {
+        sendVerificationEmail: jest.fn().mockResolvedValue(undefined),
+      } as unknown as EmailVerificationService,
     );
   });
 
@@ -813,5 +998,37 @@ describe('AuthService sessions (real JwtService and cache)', () => {
     await expect(
       service.refreshToken(afterReset.refresh_token),
     ).resolves.toHaveProperty('refresh_token');
+  });
+
+  // With the variables unset, every login and refresh used to answer 500
+  it('logs in and refreshes with the default lifetimes when none are configured', async () => {
+    const unconfigured: Record<string, string> = {
+      JWT_SECRET: config.JWT_SECRET,
+      JWT_REFRESH_SECRET: config.JWT_REFRESH_SECRET,
+    };
+    const jwtService = new JwtService({ secret: config.JWT_SECRET });
+    service = new AuthService(
+      {
+        findById: jest.fn().mockResolvedValue(user),
+      } as unknown as UsersService,
+      jwtService,
+      { get: (key: string) => unconfigured[key] } as unknown as ConfigService,
+      emailService as unknown as EmailService,
+      createCache(),
+      {} as EmailVerificationService,
+    );
+
+    const session = await service.login(user);
+    const rotated = await service.refreshToken(session.refresh_token);
+
+    const lifetime = (token: string) => {
+      const { iat, exp } = jwtService.decode<{ iat: number; exp: number }>(
+        token,
+      );
+      return exp - iat;
+    };
+    expect(lifetime(session.access_token)).toBe(15 * 60);
+    expect(lifetime(session.refresh_token)).toBe(7 * 24 * 60 * 60);
+    expect(lifetime(rotated.access_token)).toBe(15 * 60);
   });
 });

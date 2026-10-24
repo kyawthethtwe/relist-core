@@ -31,15 +31,19 @@ export class StripeService {
       customerId,
       metadata = {},
       description,
+      idempotencyKey,
     } = createPaymentIntentDto;
-    return await this.stripe.paymentIntents.create({
-      amount,
-      currency,
-      customer: customerId,
-      metadata,
-      description,
-      automatic_payment_methods: { enabled: true },
-    });
+    return await this.stripe.paymentIntents.create(
+      {
+        amount,
+        currency,
+        customer: customerId,
+        metadata,
+        description,
+        automatic_payment_methods: { enabled: true },
+      },
+      { idempotencyKey },
+    );
   }
 
   async retrievePaymentIntent(
@@ -67,20 +71,44 @@ export class StripeService {
   }
 
   // Cancel a payment intent (e.g. when its transaction expires) so the
-  // buyer can no longer pay for an order that no longer exists
+  // buyer can no longer pay for an order that no longer exists. Cancelling
+  // is the same operation whichever flow asks, so the key is the intent's.
   async cancelPaymentIntent(
     paymentIntentId: string,
   ): Promise<Stripe.PaymentIntent> {
-    return await this.stripe.paymentIntents.cancel(paymentIntentId);
+    return await this.stripe.paymentIntents.cancel(
+      paymentIntentId,
+      {},
+      { idempotencyKey: `cancel-${paymentIntentId}` },
+    );
   }
 
   async createRefund(createRefundDto: CreateRefundDto): Promise<Stripe.Refund> {
-    const { paymentId, amount, reason } = createRefundDto;
-    return await this.stripe.refunds.create({
-      payment_intent: paymentId,
-      amount,
-      reason,
-    });
+    const { paymentId, amount, reason, metadata, idempotencyKey } =
+      createRefundDto;
+    return await this.stripe.refunds.create(
+      {
+        payment_intent: paymentId,
+        amount,
+        reason,
+        metadata,
+      },
+      { idempotencyKey },
+    );
+  }
+
+  // Stripe answered and turned the request down, so nothing was applied.
+  // A dropped connection, a 5xx or an unrecognised error leaves the outcome
+  // unknown: the request may have gone through on Stripe's side.
+  static isRequestRejected(error: unknown): boolean {
+    return (
+      error instanceof Stripe.errors.StripeCardError ||
+      error instanceof Stripe.errors.StripeInvalidRequestError ||
+      error instanceof Stripe.errors.StripeAuthenticationError ||
+      error instanceof Stripe.errors.StripePermissionError ||
+      error instanceof Stripe.errors.StripeRateLimitError ||
+      error instanceof Stripe.errors.StripeIdempotencyError
+    );
   }
 
   constructWebhookEvent(

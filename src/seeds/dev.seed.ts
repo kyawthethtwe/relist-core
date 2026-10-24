@@ -15,6 +15,7 @@ import {
   UserAddress,
   UserRole,
 } from '../users/entities/user/user.entity';
+import { assertSafeToSeed } from './seed-guard';
 
 type SeedUser = {
   email: string;
@@ -55,12 +56,10 @@ type UploadedImageInfo = {
   format?: string;
 };
 
-const DEFAULT_PASSWORD = process.env.SEED_PASSWORD || 'SeedPass123!';
-
 const seedUsers: SeedUser[] = [
   {
     email: 'admin@revibe.dev',
-    name: 'ReVibe Admin',
+    name: 'Relist Admin',
     role: UserRole.ADMIN,
     phone: '+6600000001',
     avatarUrl: 'https://picsum.photos/id/1005/300/300',
@@ -423,6 +422,9 @@ async function seedUsersAndGetMap(
       user.provider = AuthProvider.EMAIL;
       user.password = passwordHash;
     }
+    // Seeded addresses can't receive mail, and these are the demo-login
+    // accounts, so they start verified instead of showing the reminder
+    user.emailVerifiedAt ??= new Date();
 
     const saved = await userRepository.save(user);
     usersByEmail.set(saved.email, saved);
@@ -560,13 +562,15 @@ async function seedProductsWithImages(
 }
 
 async function runSeed() {
+  // Checked before connecting: see seed-guard.ts
+  const { password, databaseHost } = assertSafeToSeed(process.env);
   const useCloudinary = configureCloudinary();
-  const passwordHash = await bcrypt.hash(DEFAULT_PASSWORD, 10);
+  const passwordHash = await bcrypt.hash(password, 10);
 
   await dataSource.initialize();
 
   try {
-    console.log('Starting dev seed...');
+    console.log(`Starting dev seed against ${databaseHost}...`);
     console.log(`Cloudinary upload enabled: ${useCloudinary ? 'yes' : 'no'}`);
 
     const usersByEmail = await seedUsersAndGetMap(passwordHash);
@@ -578,7 +582,7 @@ async function runSeed() {
     for (const user of seedUsers) {
       console.log(`- ${user.email} (${user.role})`);
     }
-    console.log(`Shared password: ${DEFAULT_PASSWORD}`);
+    console.log('Shared password: the SEED_PASSWORD you set for this run');
   } finally {
     await dataSource.destroy();
   }

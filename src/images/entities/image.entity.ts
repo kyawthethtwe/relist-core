@@ -2,6 +2,7 @@ import {
   Column,
   CreateDateColumn,
   Entity,
+  Index,
   PrimaryGeneratedColumn,
   UpdateDateColumn,
   ManyToOne,
@@ -18,6 +19,7 @@ export enum ImageType {
 import { Product } from '../../products/entities/product.entity';
 
 @Entity()
+@Index(['entityType', 'entityId']) // Every image lookup is by owning entity
 export class Image {
   @PrimaryGeneratedColumn('uuid')
   id: string;

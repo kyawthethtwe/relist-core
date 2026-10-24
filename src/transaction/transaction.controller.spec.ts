@@ -4,10 +4,12 @@ import { TransactionController } from './transaction.controller';
 import { CreatePaymentIntentDto } from './dto/payment-intent.dto';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
 import { UpdateTransactionDto } from './dto/update-transaction.dto';
+import { DeliverySimulationService } from './delivery-simulation.service';
 import { TransactionService } from './transaction.service';
 
 describe('TransactionController', () => {
   let controller: TransactionController;
+  let deliverySimulationService: { run: jest.Mock };
   let transactionService: {
     createTransaction: jest.Mock;
     findAll: jest.Mock;
@@ -17,7 +19,9 @@ describe('TransactionController', () => {
     findOne: jest.Mock;
     updateTransaction: jest.Mock;
     cancelTransaction: jest.Mock;
-    updateTransactionItem: jest.Mock;
+    cancelTransactionItem: jest.Mock;
+    refundTransactionItem: jest.Mock;
+    requestReturn: jest.Mock;
     createPaymentIntent: jest.Mock;
     confirmPayment: jest.Mock;
   };
@@ -37,16 +41,23 @@ describe('TransactionController', () => {
             findOne: jest.fn(),
             updateTransaction: jest.fn(),
             cancelTransaction: jest.fn(),
-            updateTransactionItem: jest.fn(),
+            cancelTransactionItem: jest.fn(),
+            refundTransactionItem: jest.fn(),
+            requestReturn: jest.fn(),
             createPaymentIntent: jest.fn(),
             confirmPayment: jest.fn(),
           },
+        },
+        {
+          provide: DeliverySimulationService,
+          useValue: { run: jest.fn() },
         },
       ],
     }).compile();
 
     controller = module.get<TransactionController>(TransactionController);
     transactionService = module.get(TransactionService);
+    deliverySimulationService = module.get(DeliverySimulationService);
   });
 
   afterEach(() => {
@@ -110,11 +121,54 @@ describe('TransactionController', () => {
       user: { id: 'buyer-1', role: UserRole.USER },
     };
 
-    await controller.cancelTransaction('txn-1', req as never, 'changed mind');
+    await controller.cancelTransaction('txn-1', req as never, {
+      reason: 'changed mind',
+    });
     expect(transactionService.cancelTransaction).toHaveBeenCalledWith(
       'txn-1',
       'buyer-1',
       'changed mind',
+    );
+  });
+
+  it('cancels without a body', async () => {
+    const req = {
+      user: { id: 'buyer-1', role: UserRole.USER },
+    };
+
+    await controller.cancelTransaction('txn-1', req as never);
+    expect(transactionService.cancelTransaction).toHaveBeenCalledWith(
+      'txn-1',
+      'buyer-1',
+      undefined,
+    );
+  });
+
+  it('passes the buyer to cancelTransactionItem', async () => {
+    const req = {
+      user: { id: 'buyer-1', role: UserRole.USER },
+    };
+
+    await controller.cancelTransactionItem('item-1', req as never, {
+      reason: 'Too slow',
+    });
+    expect(transactionService.cancelTransactionItem).toHaveBeenCalledWith(
+      'item-1',
+      'buyer-1',
+      'Too slow',
+    );
+  });
+
+  it('passes the admin to refundTransactionItem', async () => {
+    const req = {
+      user: { id: 'admin-1', role: UserRole.ADMIN },
+    };
+
+    await controller.refundTransactionItem('item-1', req as never, {});
+    expect(transactionService.refundTransactionItem).toHaveBeenCalledWith(
+      'item-1',
+      'admin-1',
+      undefined,
     );
   });
 
@@ -170,5 +224,25 @@ describe('TransactionController', () => {
       buyer: buyerStats,
       seller: sellerStats,
     });
+  });
+
+  it('passes the buyer and reason to requestReturn', async () => {
+    const req = { user: { id: 'buyer-1', role: UserRole.USER } };
+
+    await controller.requestReturn('item-1', req as never, {
+      reason: 'Not as described',
+    });
+    expect(transactionService.requestReturn).toHaveBeenCalledWith(
+      'item-1',
+      'buyer-1',
+      'Not as described',
+    );
+  });
+
+  it('starts a delivery run and returns its counts', async () => {
+    const counts = { delivered: 1, shipped: 2, returned: 0, skipped: 0 };
+    deliverySimulationService.run.mockResolvedValue(counts);
+
+    await expect(controller.runDelivery()).resolves.toEqual(counts);
   });
 });

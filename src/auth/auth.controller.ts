@@ -23,6 +23,7 @@ import { User } from '../users/entities/user/user.entity';
 import { UsersService } from '../users/users.service';
 import { AuthService } from './auth.service';
 import { Public } from './decorators/public.decorator';
+import { DemoLoginDto } from './dto/demo-login.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { LoginDto } from './dto/login.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
@@ -30,6 +31,7 @@ import { RegisterDto } from './dto/register.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { LocalAuthGuard } from './guards/local-auth.guard';
+import { resolveTokenLifetimes, TokenLifetimes } from './token-lifetimes';
 
 interface RequestWithUser extends Request {
   user: User;
@@ -38,11 +40,17 @@ interface RequestWithUser extends Request {
 @ApiTags('Authentication')
 @Controller('auth')
 export class AuthController {
+  // Same parser and defaults as AuthService, so each cookie lives exactly as
+  // long as the refresh token it travels with
+  private readonly tokenLifetimes: TokenLifetimes;
+
   constructor(
     private authService: AuthService,
     private configService: ConfigService,
     private usersService: UsersService,
-  ) {}
+  ) {
+    this.tokenLifetimes = resolveTokenLifetimes(this.configService);
+  }
 
   // The per-email lockout in AuthService caps guesses against one account;
   // this caps how fast one source can work through many accounts.
@@ -65,25 +73,47 @@ export class AuthController {
     return { user: result.user };
   }
 
-  // Each registration sends a welcome email, so this is a spam amplifier
+  // One-click sign-in as a seeded demo account (see AuthService.demoLogin);
+  // 404 unless DEMO_LOGIN_ENABLED=true
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Public()
+  @Post('demo-login')
+  @ApiOperation({ summary: 'Sign in as a seeded demo account' })
+  @ApiResponse({ status: 201, description: 'Login successful' })
+  @ApiResponse({
+    status: 404,
+    description: 'Demo sign-in is off, or the account was not seeded',
+  })
+  async demoLogin(
+    @Body() demoLoginDto: DemoLoginDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.authService.demoLogin(demoLoginDto.role);
+    this.setAuthCookies(res, result.access_token, result.refresh_token);
+    return { user: result.user };
+  }
+
+  // Each registration sends an email, so this is a spam amplifier. No
+  // session: the account is pending until the emailed link is opened.
   @Throttle({ default: { limit: 5, ttl: 60 * 60_000 } })
   @Public()
   @Post('register')
-  @ApiOperation({ summary: 'Register a new user' })
-  @ApiResponse({ status: 201, description: 'User registered successfully' })
-  @ApiResponse({ status: 409, description: 'User already exists' })
+  @ApiOperation({
+    summary: 'Start a signup; the emailed link completes the account',
+  })
+  @ApiResponse({ status: 201, description: 'Link sent; nobody is signed in' })
+  @ApiResponse({ status: 409, description: 'A verified account has the email' })
   @ApiResponse({ status: 400, description: 'Invalid input data' })
-  async register(
-    @Body() registerDto: RegisterDto,
-    @Res({ passthrough: true }) res: Response,
-  ) {
-    const result = await this.authService.register(
+  async register(@Body() registerDto: RegisterDto) {
+    const { email } = await this.authService.register(
       registerDto.email,
       registerDto.password,
       registerDto.name,
     );
-    this.setAuthCookies(res, result.access_token, result.refresh_token);
-    return { user: result.user };
+    return {
+      message: 'Check your email to finish creating your account',
+      email,
+    };
   }
 
   @Public()
@@ -149,7 +179,7 @@ export class AuthController {
   }
 
   // Emails any address supplied, so an open loop here spams third parties
-  // and burns Resend quota
+  // and burns email quota
   @Throttle({ default: { limit: 3, ttl: 15 * 60_000 } })
   @Public()
   @Post('forgot-password')
@@ -196,19 +226,19 @@ export class AuthController {
     // (revibe-app/src/proxy.ts) reads the role claim from this cookie, and a
     // cookie that vanished with its token would bounce an admin who had
     // merely been idle.
-    const maxAge = this.getDurationMs(
-      this.configService.get<string>('REFRESH_TOKEN_EXPIRES_IN'),
-      7 * 24 * 60 * 60 * 1000,
+    res.cookie(
+      'access_token',
+      token,
+      this.getCookieOptions(this.tokenLifetimes.refreshTokenMs),
     );
-    res.cookie('access_token', token, this.getCookieOptions(maxAge));
   }
 
   private setRefreshTokenCookie(res: Response, token: string): void {
-    const maxAge = this.getDurationMs(
-      this.configService.get<string>('REFRESH_TOKEN_EXPIRES_IN'),
-      7 * 24 * 60 * 60 * 1000,
+    res.cookie(
+      'refresh_token',
+      token,
+      this.getCookieOptions(this.tokenLifetimes.refreshTokenMs),
     );
-    res.cookie('refresh_token', token, this.getCookieOptions(maxAge));
   }
 
   private clearAuthCookies(res: Response): void {
@@ -217,40 +247,20 @@ export class AuthController {
   }
 
   private getCookieOptions(maxAge: number): CookieOptions {
-    // In production the API and frontend live on different origins, and
-    // browsers only send cross-site cookies with SameSite=None + Secure.
-    // Locally (http) Secure cookies would be dropped, so keep Lax there.
+    // The frontend proxies the API under its own origin (revibe-app
+    // next.config.ts rewrites /api/*), so these cookies are first-party and
+    // Lax works everywhere. Lax is also the CSRF defence: browsers leave the
+    // cookies off cross-site form posts. SameSite=None was only needed while
+    // the browser called the API host directly. Locally (http) Secure cookies
+    // would be dropped, so Secure is production-only.
     const isProduction = this.configService.get('NODE_ENV') === 'production';
     return {
       httpOnly: true,
       secure: isProduction,
-      sameSite: isProduction ? 'none' : 'lax',
+      sameSite: 'lax',
       path: '/',
       maxAge,
     };
-  }
-
-  private getDurationMs(value: string | undefined, fallback: number): number {
-    if (!value) return fallback;
-
-    const directMs = Number(value);
-    if (!Number.isNaN(directMs) && directMs > 0) {
-      return directMs * 1000;
-    }
-
-    const match = /^(\d+)\s*([smhd])$/i.exec(value.trim());
-    if (!match) return fallback;
-
-    const amount = Number(match[1]);
-    const unit = match[2].toLowerCase();
-    const multipliers: Record<string, number> = {
-      s: 1000,
-      m: 60_000,
-      h: 3_600_000,
-      d: 86_400_000,
-    };
-
-    return amount * (multipliers[unit] || 1);
   }
 
   private getCookieFromHeader(req: Request, cookieName: string): string | null {

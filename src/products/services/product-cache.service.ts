@@ -7,10 +7,23 @@ import { ProductListResponse } from '../interfaces/product-filter.interface';
 
 type SellerStatistics = Record<string, unknown>;
 
+// A seller's public page and their own dashboard list different statuses,
+// so they are cached under separate keys
+export type SellerListingScope = 'public' | 'owner';
+
 @Injectable()
 export class ProductCacheService {
   private readonly logger = new Logger(ProductCacheService.name);
-  private readonly cacheKeyRegistry = new Set<string>();
+
+  // Every key carries the generation of its prefix (and of ALL_SCOPE).
+  // Lists that can't be found by key, such as featured pages and search
+  // results, are invalidated by bumping the generation: their old entries
+  // become unreachable and the bounded store ages them out. This replaces a
+  // registry of every key ever written, which only grew. It holds one entry
+  // per prefix. Generations live in this process, like the in-memory store;
+  // a shared Redis store would need them stored next to the data.
+  private readonly generations = new Map<string, number>();
+  private static readonly ALL_SCOPE = 'all';
 
   // Cache TTL in milliseconds (cache-manager v6 expects ms)
   private readonly CACHE_TTL = {
@@ -43,13 +56,12 @@ export class ProductCacheService {
     products: Product[],
     limit: number,
   ): Promise<void> {
-    const key = `${this.CACHE_KEYS.FEATURED}:${limit}`;
+    const key = this.buildKey(this.CACHE_KEYS.FEATURED, limit);
     await this.cacheManager.set(
       key,
       products,
       this.CACHE_TTL.FEATURED_PRODUCTS,
     );
-    this.trackKey(key);
     this.logger.debug(`Cached featured products: ${key}`);
   }
 
@@ -57,7 +69,7 @@ export class ProductCacheService {
    * Get cached featured products
    */
   async getCachedFeaturedProducts(limit: number): Promise<Product[] | null> {
-    const key = `${this.CACHE_KEYS.FEATURED}:${limit}`;
+    const key = this.buildKey(this.CACHE_KEYS.FEATURED, limit);
     const cached = await this.cacheManager.get<Product[]>(key);
     if (cached) {
       this.logger.debug(`Cache hit for featured products: ${key}`);
@@ -69,9 +81,8 @@ export class ProductCacheService {
    * Cache product details
    */
   async cacheProduct(product: Product): Promise<void> {
-    const key = `${this.CACHE_KEYS.PRODUCT}:${product.id}`;
+    const key = this.buildKey(this.CACHE_KEYS.PRODUCT, product.id);
     await this.cacheManager.set(key, product, this.CACHE_TTL.PRODUCT_DETAILS);
-    this.trackKey(key);
     this.logger.debug(`Cached product: ${key}`);
   }
 
@@ -79,7 +90,7 @@ export class ProductCacheService {
    * Get cached product details
    */
   async getCachedProduct(productId: string): Promise<Product | null> {
-    const key = `${this.CACHE_KEYS.PRODUCT}:${productId}`;
+    const key = this.buildKey(this.CACHE_KEYS.PRODUCT, productId);
     const cached = await this.cacheManager.get<Product>(key);
     if (cached) {
       this.logger.debug(`Cache hit for product: ${key}`);
@@ -96,7 +107,6 @@ export class ProductCacheService {
   ): Promise<void> {
     const key = this.generateSearchKey(searchDto);
     await this.cacheManager.set(key, results, this.CACHE_TTL.SEARCH_RESULTS);
-    this.trackKey(key);
     this.logger.debug(`Cached search results: ${key}`);
 
     // Track popular searches
@@ -126,13 +136,17 @@ export class ProductCacheService {
     page: number = 1,
     limit: number = 20,
   ): Promise<void> {
-    const key = `${this.CACHE_KEYS.CATEGORY}:${categoryId}:${page}:${limit}`;
+    const key = this.buildKey(
+      this.CACHE_KEYS.CATEGORY,
+      categoryId,
+      page,
+      limit,
+    );
     await this.cacheManager.set(
       key,
       products,
       this.CACHE_TTL.CATEGORY_PRODUCTS,
     );
-    this.trackKey(key);
     this.logger.debug(`Cached category products: ${key}`);
   }
 
@@ -144,7 +158,12 @@ export class ProductCacheService {
     page: number = 1,
     limit: number = 20,
   ): Promise<ProductListResponse | null> {
-    const key = `${this.CACHE_KEYS.CATEGORY}:${categoryId}:${page}:${limit}`;
+    const key = this.buildKey(
+      this.CACHE_KEYS.CATEGORY,
+      categoryId,
+      page,
+      limit,
+    );
     const cached = await this.cacheManager.get<ProductListResponse>(key);
     if (cached) {
       this.logger.debug(`Cache hit for category products: ${key}`);
@@ -158,18 +177,21 @@ export class ProductCacheService {
   async cacheSellerProducts(
     sellerId: string,
     products: Product[],
+    scope: SellerListingScope = 'public',
   ): Promise<void> {
-    const key = `${this.CACHE_KEYS.SELLER}:${sellerId}`;
+    const key = this.sellerKey(sellerId, scope);
     await this.cacheManager.set(key, products, this.CACHE_TTL.SELLER_PRODUCTS);
-    this.trackKey(key);
     this.logger.debug(`Cached seller products: ${key}`);
   }
 
   /**
    * Get cached seller products
    */
-  async getCachedSellerProducts(sellerId: string): Promise<Product[] | null> {
-    const key = `${this.CACHE_KEYS.SELLER}:${sellerId}`;
+  async getCachedSellerProducts(
+    sellerId: string,
+    scope: SellerListingScope = 'public',
+  ): Promise<Product[] | null> {
+    const key = this.sellerKey(sellerId, scope);
     const cached = await this.cacheManager.get<Product[]>(key);
     if (cached) {
       this.logger.debug(`Cache hit for seller products: ${key}`);
@@ -184,9 +206,8 @@ export class ProductCacheService {
     sellerId: string,
     stats: SellerStatistics,
   ): Promise<void> {
-    const key = `${this.CACHE_KEYS.STATS}:seller:${sellerId}`;
+    const key = this.buildKey(this.CACHE_KEYS.STATS, 'seller', sellerId);
     await this.cacheManager.set(key, stats, this.CACHE_TTL.STATISTICS);
-    this.trackKey(key);
     this.logger.debug(`Cached seller statistics: ${key}`);
   }
 
@@ -196,7 +217,7 @@ export class ProductCacheService {
   async getCachedSellerStatistics(
     sellerId: string,
   ): Promise<SellerStatistics | null> {
-    const key = `${this.CACHE_KEYS.STATS}:seller:${sellerId}`;
+    const key = this.buildKey(this.CACHE_KEYS.STATS, 'seller', sellerId);
     const cached = await this.cacheManager.get<SellerStatistics>(key);
     if (cached) {
       this.logger.debug(`Cache hit for seller statistics: ${key}`);
@@ -212,34 +233,30 @@ export class ProductCacheService {
     sellerId?: string,
     categoryId?: string,
   ): Promise<void> {
-    const keysToDelete = [
-      `${this.CACHE_KEYS.PRODUCT}:${productId}`,
-      `${this.CACHE_KEYS.FEATURED}:*`, // Featured products might change
-    ];
-
-    if (sellerId) {
-      keysToDelete.push(`${this.CACHE_KEYS.SELLER}:${sellerId}`);
-      keysToDelete.push(`${this.CACHE_KEYS.STATS}:seller:${sellerId}`);
-    }
-
+    // Any change can move a listing into or out of the featured list and
+    // search results
+    this.bumpGeneration(this.CACHE_KEYS.FEATURED);
+    this.bumpGeneration(this.CACHE_KEYS.SEARCH);
     if (categoryId) {
-      keysToDelete.push(`${this.CACHE_KEYS.CATEGORY}:${categoryId}:*`);
+      // Category pages share one generation: an edit can move a listing to
+      // another category, and only the old one is passed in
+      this.bumpGeneration(this.CACHE_KEYS.CATEGORY);
     }
 
-    // Also invalidate search results cache
-    keysToDelete.push(`${this.CACHE_KEYS.SEARCH}:*`);
+    const keysToDelete = [this.buildKey(this.CACHE_KEYS.PRODUCT, productId)];
+    if (sellerId) {
+      keysToDelete.push(
+        this.sellerKey(sellerId, 'public'),
+        this.sellerKey(sellerId, 'owner'),
+        this.buildKey(this.CACHE_KEYS.STATS, 'seller', sellerId),
+      );
+    }
 
-    for (const keyPattern of keysToDelete) {
+    for (const key of keysToDelete) {
       try {
-        if (keyPattern.includes('*')) {
-          // Handle wildcard deletion
-          await this.deleteByPattern(keyPattern);
-        } else {
-          await this.cacheManager.del(keyPattern);
-          this.removeTrackedKey(keyPattern);
-        }
+        await this.cacheManager.del(key);
       } catch (error) {
-        this.logger.warn(`Failed to delete cache key ${keyPattern}:`, error);
+        this.logger.warn(`Failed to delete cache key ${key}:`, error);
       }
     }
 
@@ -249,25 +266,12 @@ export class ProductCacheService {
   /**
    * Invalidate all product-related cache
    */
-  async invalidateAllProductCache(): Promise<void> {
-    try {
-      const patterns = [
-        `${this.CACHE_KEYS.FEATURED}:*`,
-        `${this.CACHE_KEYS.PRODUCT}:*`,
-        `${this.CACHE_KEYS.SEARCH}:*`,
-        `${this.CACHE_KEYS.CATEGORY}:*`,
-        `${this.CACHE_KEYS.SELLER}:*`,
-        `${this.CACHE_KEYS.STATS}:*`,
-      ];
-
-      for (const pattern of patterns) {
-        await this.deleteByPattern(pattern);
-      }
-
-      this.logger.log('Invalidated all product cache');
-    } catch (error) {
-      this.logger.error('Failed to invalidate all product cache:', error);
-    }
+  invalidateAllProductCache(): Promise<void> {
+    // Every key includes the ALL_SCOPE generation, so this orphans them all
+    // without touching other modules' entries in a shared store
+    this.bumpGeneration(ProductCacheService.ALL_SCOPE);
+    this.logger.log('Invalidated all product cache');
+    return Promise.resolve();
   }
 
   /**
@@ -307,7 +311,7 @@ export class ProductCacheService {
       return Promise.resolve({
         hitRate: 'N/A', // Would need to implement hit rate tracking
         missRate: 'N/A',
-        keyCount: this.cacheKeyRegistry.size,
+        keyCount: this.countStoredKeys(),
         memoryUsage: 'N/A',
         timestamp: new Date(),
       });
@@ -357,7 +361,7 @@ export class ProductCacheService {
     };
 
     const keyData = Buffer.from(JSON.stringify(params)).toString('base64');
-    return `${this.CACHE_KEYS.SEARCH}:${keyData}`;
+    return this.buildKey(this.CACHE_KEYS.SEARCH, keyData);
   }
 
   /**
@@ -379,48 +383,34 @@ export class ProductCacheService {
         existing,
         this.CACHE_TTL.POPULAR_SEARCHES,
       );
-      this.trackKey(key);
     } catch (error) {
       this.logger.warn('Failed to track popular search:', error);
     }
   }
 
-  /**
-   * Delete cache keys by pattern (implementation depends on cache store)
-   */
-  private async deleteByPattern(pattern: string): Promise<void> {
-    try {
-      const escapedPattern = pattern
-        .split('*')
-        .map((part) => this.escapeRegex(part))
-        .join('.*');
-      const regex = new RegExp(`^${escapedPattern}$`);
-      const keysToDelete = Array.from(this.cacheKeyRegistry).filter((key) =>
-        regex.test(key),
-      );
-
-      for (const key of keysToDelete) {
-        await this.cacheManager.del(key);
-        this.removeTrackedKey(key);
-      }
-
-      this.logger.debug(
-        `Deleted ${keysToDelete.length} cache keys matching pattern: ${pattern}`,
-      );
-    } catch (error) {
-      this.logger.warn(`Failed to delete cache pattern ${pattern}:`, error);
-    }
+  private sellerKey(sellerId: string, scope: SellerListingScope): string {
+    return scope === 'owner'
+      ? this.buildKey(this.CACHE_KEYS.SELLER, sellerId, 'own')
+      : this.buildKey(this.CACHE_KEYS.SELLER, sellerId);
   }
 
-  private trackKey(key: string): void {
-    this.cacheKeyRegistry.add(key);
+  private buildKey(prefix: string, ...parts: Array<string | number>): string {
+    const generation = `g${this.generation(ProductCacheService.ALL_SCOPE)}.${this.generation(prefix)}`;
+    return [prefix, generation, ...parts].join(':');
   }
 
-  private removeTrackedKey(key: string): void {
-    this.cacheKeyRegistry.delete(key);
+  private generation(scope: string): number {
+    return this.generations.get(scope) ?? 0;
   }
 
-  private escapeRegex(value: string): string {
-    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  private bumpGeneration(scope: string): void {
+    this.generations.set(scope, this.generation(scope) + 1);
+  }
+
+  // Entries in the underlying store, orphaned generations included until
+  // they are evicted
+  private countStoredKeys(): number {
+    const store: unknown = this.cacheManager.stores?.[0]?.store;
+    return store instanceof Map ? store.size : 0;
   }
 }

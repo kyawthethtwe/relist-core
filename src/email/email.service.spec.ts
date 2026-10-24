@@ -5,34 +5,35 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
-import { CreateEmailOptions, Resend } from 'resend';
 import { ContactEmailDto } from './dto/contact-email.dto';
 import { EmailService } from './email.service';
 
-const mockSend = jest.fn();
+// The JSON body Brevo's send endpoint receives
+interface BrevoMessage {
+  sender: { email: string; name: string };
+  to: { email: string }[];
+  subject: string;
+  htmlContent?: string;
+  textContent?: string;
+  replyTo?: { email: string };
+}
 
-jest.mock('resend', () => ({
-  Resend: jest.fn().mockImplementation(() => ({
-    emails: { send: mockSend },
-  })),
-}));
-
-const sent = { data: { id: 'email-1' }, error: null, headers: null };
-const rejected = {
-  data: null,
-  error: {
-    name: 'validation_error',
-    statusCode: 403,
-    message:
-      'You can only send testing emails to your own email address (owner@example.com).',
-  },
-  headers: null,
-};
+const sent = () =>
+  new Response(JSON.stringify({ messageId: '<id@brevo>' }), { status: 201 });
+const rejected = () =>
+  new Response(
+    JSON.stringify({
+      code: 'unauthorized',
+      message: 'Sender owner@example.com is not valid. Validate your sender.',
+    }),
+    { status: 400 },
+  );
 
 describe('EmailService', () => {
   const defaultConfig: Record<string, string | undefined> = {
-    RESEND_API_KEY: 're_test_123',
-    RESEND_SENDER_EMAIL: 'ReVibe <no-reply@revibe.test>',
+    BREVO_API_KEY: 'xkeysib-test',
+    BREVO_SENDER_EMAIL: 'no-reply@revibe.test',
+    BREVO_SENDER_NAME: 'Relist Support',
     ADMIN_CONTACT_EMAIL: 'admin@revibe.test',
   };
 
@@ -44,6 +45,7 @@ describe('EmailService', () => {
     captchaToken: 'captcha-token',
   };
 
+  let fetchMock: jest.SpyInstance;
   let loggerError: jest.SpyInstance;
 
   async function createService(
@@ -63,13 +65,15 @@ describe('EmailService', () => {
     return module.get<EmailService>(EmailService);
   }
 
-  function sentMessage(call: number): CreateEmailOptions {
-    return (mockSend.mock.calls[call] as [CreateEmailOptions])[0];
+  function sentMessage(call: number): BrevoMessage {
+    const [, init] = fetchMock.mock.calls[call] as [string, RequestInit];
+    return JSON.parse(init.body as string) as BrevoMessage;
   }
 
   beforeEach(() => {
-    mockSend.mockReset();
-    mockSend.mockResolvedValue(sent);
+    fetchMock = jest
+      .spyOn(global, 'fetch')
+      .mockImplementation(() => Promise.resolve(sent()));
     jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     loggerError = jest
       .spyOn(Logger.prototype, 'error')
@@ -77,17 +81,11 @@ describe('EmailService', () => {
   });
 
   afterEach(() => {
-    jest.clearAllMocks();
-  });
-
-  it('constructs the Resend client with the configured API key', async () => {
-    await createService();
-
-    expect(Resend).toHaveBeenCalledWith('re_test_123');
+    jest.restoreAllMocks();
   });
 
   describe('sendEmail', () => {
-    it('sends HTML from the configured sender', async () => {
+    it('posts HTML to Brevo from the configured sender, with the API key', async () => {
       const service = await createService();
 
       await service.sendEmail({
@@ -96,11 +94,20 @@ describe('EmailService', () => {
         html: '<p>Hi</p>',
       });
 
-      expect(mockSend).toHaveBeenCalledWith({
-        to: 'buyer@test.com',
-        from: 'ReVibe <no-reply@revibe.test>',
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://api.brevo.com/v3/smtp/email',
+        expect.objectContaining({
+          method: 'POST',
+          headers: expect.objectContaining({
+            'api-key': 'xkeysib-test',
+          }) as unknown as Record<string, string>,
+        }),
+      );
+      expect(sentMessage(0)).toEqual({
+        sender: { email: 'no-reply@revibe.test', name: 'Relist Support' },
+        to: [{ email: 'buyer@test.com' }],
         subject: 'Hello',
-        html: '<p>Hi</p>',
+        htmlContent: '<p>Hi</p>',
       });
     });
 
@@ -113,12 +120,12 @@ describe('EmailService', () => {
         text: 'Hi',
       });
 
-      expect(sentMessage(0)).toMatchObject({ text: 'Hi' });
-      expect(sentMessage(0)).not.toHaveProperty('html');
+      expect(sentMessage(0)).toMatchObject({ textContent: 'Hi' });
+      expect(sentMessage(0)).not.toHaveProperty('htmlContent');
     });
 
-    it('falls back to the Resend test sender when RESEND_SENDER_EMAIL is unset', async () => {
-      const service = await createService({ RESEND_SENDER_EMAIL: undefined });
+    it('names the sender "Relist" when BREVO_SENDER_NAME is unset', async () => {
+      const service = await createService({ BREVO_SENDER_NAME: undefined });
 
       await service.sendEmail({
         to: 'buyer@test.com',
@@ -126,11 +133,14 @@ describe('EmailService', () => {
         text: 'Hi',
       });
 
-      expect(sentMessage(0).from).toBe('onboarding@resend.dev');
+      expect(sentMessage(0).sender).toEqual({
+        email: 'no-reply@revibe.test',
+        name: 'Relist',
+      });
     });
 
-    it('throws when Resend returns an error, logging the reason instead of exposing it', async () => {
-      mockSend.mockResolvedValue(rejected);
+    it('throws when Brevo rejects the email, logging the reason instead of exposing it', async () => {
+      fetchMock.mockImplementation(() => Promise.resolve(rejected()));
       const service = await createService();
 
       await expect(
@@ -147,8 +157,9 @@ describe('EmailService', () => {
       );
     });
 
-    it('rejects without calling Resend when RESEND_API_KEY is unset', async () => {
-      const service = await createService({ RESEND_API_KEY: undefined });
+    it('throws the same generic error when Brevo cannot be reached', async () => {
+      fetchMock.mockRejectedValue(new TypeError('fetch failed'));
+      const service = await createService();
 
       await expect(
         service.sendEmail({
@@ -156,10 +167,26 @@ describe('EmailService', () => {
           subject: 'Hello',
           text: 'Hi',
         }),
-      ).rejects.toThrow(ServiceUnavailableException);
-      expect(Resend).not.toHaveBeenCalled();
-      expect(mockSend).not.toHaveBeenCalled();
+      ).rejects.toThrow(
+        new InternalServerErrorException('Failed to send email'),
+      );
     });
+
+    it.each(['BREVO_API_KEY', 'BREVO_SENDER_EMAIL'])(
+      'rejects without calling Brevo when %s is unset',
+      async (missing) => {
+        const service = await createService({ [missing]: undefined });
+
+        await expect(
+          service.sendEmail({
+            to: 'buyer@test.com',
+            subject: 'Hello',
+            text: 'Hi',
+          }),
+        ).rejects.toThrow(ServiceUnavailableException);
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
   });
 
   describe('sendContactEmail', () => {
@@ -168,16 +195,14 @@ describe('EmailService', () => {
 
       await service.sendContactEmail(contact);
 
-      expect(mockSend).toHaveBeenCalledTimes(2);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(sentMessage(0)).toMatchObject({
-        to: 'admin@revibe.test',
-        from: 'ReVibe <no-reply@revibe.test>',
-        replyTo: 'jane@test.com',
+        to: [{ email: 'admin@revibe.test' }],
+        replyTo: { email: 'jane@test.com' },
         subject: 'Contact: Order problem',
       });
       expect(sentMessage(1)).toMatchObject({
-        to: 'jane@test.com',
-        from: 'ReVibe <no-reply@revibe.test>',
+        to: [{ email: 'jane@test.com' }],
         subject: 'We Received Your Message',
       });
       expect(sentMessage(1)).not.toHaveProperty('replyTo');
@@ -191,20 +216,20 @@ describe('EmailService', () => {
         name: '<img src=x onerror=alert(1)>',
       });
 
-      const { html } = sentMessage(0);
+      const { htmlContent: html } = sentMessage(0);
       expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
       expect(html).not.toContain('<img');
       expect(html).toContain('First line<br>Second line');
     });
 
     it('does not confirm to the sender when the admin notification fails', async () => {
-      mockSend.mockResolvedValueOnce(rejected);
+      fetchMock.mockImplementationOnce(() => Promise.resolve(rejected()));
       const service = await createService();
 
       await expect(service.sendContactEmail(contact)).rejects.toThrow(
         InternalServerErrorException,
       );
-      expect(mockSend).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
     it('rejects without sending when ADMIN_CONTACT_EMAIL is unset', async () => {
@@ -213,7 +238,7 @@ describe('EmailService', () => {
       await expect(service.sendContactEmail(contact)).rejects.toThrow(
         ServiceUnavailableException,
       );
-      expect(mockSend).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
     });
   });
 });

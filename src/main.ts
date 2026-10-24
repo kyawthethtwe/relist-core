@@ -8,13 +8,24 @@ async function bootstrap() {
     rawBody: true,
   });
 
-  // In production the API sits behind a single reverse proxy (Render), so
-  // req.ip is the proxy's address unless we trust one hop. Rate limiting and
-  // the hCaptcha check both key off req.ip: without this every request looks
-  // like the same client and the limits would apply to all users at once.
-  // Trust exactly one hop — trusting all of them lets clients forge
-  // X-Forwarded-For and sidestep the limits entirely.
-  app.set('trust proxy', 1);
+  // req.ip is the nearest proxy's address unless we trust the proxies in
+  // front of the API. Rate limiting and the hCaptcha check both key off
+  // req.ip: trust too few and every request looks like the same client (the
+  // limits then apply to all users at once); trust too many and clients can
+  // forge X-Forwarded-For and sidestep the limits. Browsers now reach the API
+  // through the frontend's /api rewrite, which adds a hop, so the count is
+  // configurable: TRUST_PROXY_HOPS (default 1, the value used before the
+  // rewrite). See ../docs/api-proxy.md for how to check it after deploying.
+  const trustProxyHops = Number.parseInt(
+    process.env.TRUST_PROXY_HOPS ?? '1',
+    10,
+  );
+  app.set(
+    'trust proxy',
+    Number.isInteger(trustProxyHops) && trustProxyHops >= 0
+      ? trustProxyHops
+      : 1,
+  );
 
   // Swagger publishes every route, DTO shape and validation rule. That is a
   // map of the API for anyone probing it, so it is off in production unless
@@ -24,8 +35,8 @@ async function bootstrap() {
     process.env.ENABLE_SWAGGER === 'true';
 
   const config = new DocumentBuilder()
-    .setTitle('Second-Hand E-commerce API')
-    .setDescription('API for second-hand marketplace platform')
+    .setTitle('Relist API')
+    .setDescription('API for Relist, a second-hand marketplace')
     .setVersion('1.0')
     .addBearerAuth(
       {
