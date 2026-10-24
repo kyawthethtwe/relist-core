@@ -6,38 +6,58 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { CreateEmailOptions, Resend } from 'resend';
 import { escapeHtml } from '../common/utils/escape-html';
 import { SendEmailDto } from './dto/send-email.dto';
 import { ContactEmailDto } from './dto/contact-email.dto';
 
-// Resend's shared sender needs no verified domain, but it only delivers to
-// the address that owns the Resend account
-const RESEND_TEST_SENDER = 'onboarding@resend.dev';
+// Brevo's transactional email endpoint (https://developers.brevo.com)
+const BREVO_SEND_URL = 'https://api.brevo.com/v3/smtp/email';
+const BREVO_TIMEOUT_MS = 10_000;
+
+interface OutgoingEmail {
+  to: string;
+  subject: string;
+  html?: string;
+  text?: string;
+  replyTo?: string;
+}
 
 @Injectable()
 export class EmailService {
   private readonly logger = new Logger(EmailService.name);
-  // Stays null without RESEND_API_KEY: the Resend constructor throws when
-  // given no key, and missing email config shouldn't stop the API booting
-  private readonly resend: Resend | null;
-  private readonly from: string;
+  // Null until both the key and the sender are set: missing email config
+  // shouldn't stop the API booting, only make sends fail with 503
+  private readonly brevo: {
+    apiKey: string;
+    sender: { email: string; name: string };
+  } | null;
 
   constructor(private configService: ConfigService) {
-    const apiKey = this.configService.get<string>('RESEND_API_KEY');
-    this.resend = apiKey ? new Resend(apiKey) : null;
-    if (!this.resend) {
-      this.logger.warn('RESEND_API_KEY is not set; emails will not be sent');
+    const apiKey = this.configService.get<string>('BREVO_API_KEY');
+    // Brevo only sends from a sender (or domain) verified in the account,
+    // so there is no shared fallback address
+    const senderEmail = this.configService.get<string>('BREVO_SENDER_EMAIL');
+    this.brevo =
+      apiKey && senderEmail
+        ? {
+            apiKey,
+            sender: {
+              email: senderEmail,
+              name:
+                this.configService.get<string>('BREVO_SENDER_NAME') || 'Relist',
+            },
+          }
+        : null;
+    if (!this.brevo) {
+      this.logger.warn(
+        'BREVO_API_KEY or BREVO_SENDER_EMAIL is not set; emails will not be sent',
+      );
     }
-    this.from =
-      this.configService.get<string>('RESEND_SENDER_EMAIL') ||
-      RESEND_TEST_SENDER;
   }
 
   async sendEmail(sendEmailDto: SendEmailDto): Promise<void> {
     await this.deliver({
       to: sendEmailDto.to,
-      from: this.from,
       subject: sendEmailDto.subject,
       ...(sendEmailDto.html
         ? { html: sendEmailDto.html }
@@ -63,9 +83,8 @@ export class EmailService {
       '<br>',
     );
 
-    const contactMsg: CreateEmailOptions = {
+    const contactMsg: OutgoingEmail = {
       to: adminEmail,
-      from: this.from,
       replyTo: contactEmailDto.email,
       subject: `Contact: ${contactEmailDto.subject}`,
       html: `
@@ -80,9 +99,8 @@ export class EmailService {
     `,
     };
 
-    const userMsg: CreateEmailOptions = {
+    const userMsg: OutgoingEmail = {
       to: contactEmailDto.email,
-      from: this.from,
       subject: 'We Received Your Message',
       html: `
       <h2>Thank you for contacting us!</h2>
@@ -99,21 +117,45 @@ export class EmailService {
     await this.deliver(userMsg);
   }
 
-  // Resend reports failures in the returned `error` rather than throwing, so
-  // this turns them back into exceptions; otherwise a rejected email would
-  // look sent to every caller
-  private async deliver(message: CreateEmailOptions): Promise<void> {
-    if (!this.resend) {
+  // Every send goes through here, so a failure always surfaces as an
+  // exception: a rejected email must never look sent to the caller
+  private async deliver(message: OutgoingEmail): Promise<void> {
+    if (!this.brevo) {
       throw new ServiceUnavailableException('Email service is not configured');
     }
 
-    const { error } = await this.resend.emails.send(message);
-    if (error) {
-      // Log the reason but keep it out of the exception: the global filter
-      // returns exception messages to the client, and some Resend errors
-      // include the Resend account owner's address
+    let response: Response;
+    try {
+      response = await fetch(BREVO_SEND_URL, {
+        method: 'POST',
+        headers: {
+          'api-key': this.brevo.apiKey,
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: JSON.stringify({
+          sender: this.brevo.sender,
+          to: [{ email: message.to }],
+          subject: message.subject,
+          ...(message.html
+            ? { htmlContent: message.html }
+            : { textContent: message.text }),
+          ...(message.replyTo ? { replyTo: { email: message.replyTo } } : {}),
+        }),
+        signal: AbortSignal.timeout(BREVO_TIMEOUT_MS),
+      });
+    } catch (error) {
+      this.logger.error('Could not reach Brevo to send an email:', error);
+      throw new InternalServerErrorException('Failed to send email');
+    }
+
+    if (!response.ok) {
+      // Log the reason but keep it out of the exception: Nest returns an
+      // HttpException's message to the client, and Brevo's errors describe the
+      // account (unverified sender, suspended key)
+      const reason = await response.text().catch(() => '');
       this.logger.error(
-        `Resend rejected email (${error.name}): ${error.message}`,
+        `Brevo rejected email (${response.status}): ${reason.slice(0, 500)}`,
       );
       throw new InternalServerErrorException('Failed to send email');
     }

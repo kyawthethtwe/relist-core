@@ -196,6 +196,7 @@ const makeTransactionItem = (
   refundAmount: null,
   returnRequestedAt: null,
   returnReason: null,
+  paidOutAt: null,
   calculateAmounts: jest.fn(),
   ...overrides,
 });
@@ -2272,6 +2273,21 @@ describe('TransactionService', () => {
       expect(result.fulfillmentStatus).toBe(FulfillmentStatus.CANCELLED);
     });
 
+    // Postgres hands relation rows back in no set order, and an updated row
+    // moves, so the order page reshuffled after every action
+    it('lists the lines grouped by seller in a stable order', async () => {
+      const result = await findAsAdmin([
+        makeTransactionItem({ id: 'item-b', sellerId: 'seller-2' }),
+        makeTransactionItem({ id: 'item-c', sellerId: 'seller-1' }),
+        makeTransactionItem({ id: 'item-a', sellerId: 'seller-2' }),
+      ]);
+      expect(result.items.map((item) => item.id)).toEqual([
+        'item-c',
+        'item-a',
+        'item-b',
+      ]);
+    });
+
     // A requested return is still with the buyer until the delivery run
     // completes it; a returned line no longer counts
     it('counts a requested return as delivered and a returned line as inactive', async () => {
@@ -2896,7 +2912,12 @@ describe('TransactionService', () => {
 
         // Guarded on the state that was checked
         expect(transactionItemRepository.update).toHaveBeenCalledWith(
-          { id: 'item-1', status: ItemStatus.DELIVERED, refundedAt: IsNull() },
+          {
+            id: 'item-1',
+            status: ItemStatus.DELIVERED,
+            refundedAt: IsNull(),
+            paidOutAt: IsNull(),
+          },
           {
             status: ItemStatus.RETURN_REQUESTED,
             returnRequestedAt: expect.any(Date) as unknown as Date,
@@ -2944,6 +2965,13 @@ describe('TransactionService', () => {
         [
           'a line delivered more than 7 days ago',
           { deliveredAt: daysAgo(8) },
+          {},
+          'Items can only be returned within 7 days of delivery',
+        ],
+        // Payouts wait for the window, so a paid-out line is past it
+        [
+          'a line already paid out to the seller',
+          { paidOutAt: new Date() },
           {},
           'Items can only be returned within 7 days of delivery',
         ],

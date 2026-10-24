@@ -1,7 +1,7 @@
 import { ConflictException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { In, UpdateResult } from 'typeorm';
+import { In, IsNull, LessThanOrEqual, UpdateResult } from 'typeorm';
 import {
   DeliverySimulationService,
   SIMULATED_CARRIER,
@@ -82,6 +82,7 @@ describe('DeliverySimulationService', () => {
       delivered: 1,
       shipped: 1,
       returned: 1,
+      paidOut: 0,
       skipped: 0,
     });
     expect(repository.update).toHaveBeenNthCalledWith(
@@ -143,6 +144,7 @@ describe('DeliverySimulationService', () => {
       delivered: 0,
       shipped: 0,
       returned: 0,
+      paidOut: 0,
       skipped: 3,
     });
     expect(repository.update).not.toHaveBeenCalled();
@@ -190,6 +192,7 @@ describe('DeliverySimulationService', () => {
       delivered: 0,
       shipped: 0,
       returned: 1,
+      paidOut: 0,
       skipped: 1,
     });
   });
@@ -211,8 +214,60 @@ describe('DeliverySimulationService', () => {
       delivered: 0,
       shipped: 0,
       returned: 0,
+      paidOut: 0,
       skipped: 0,
     });
+  });
+
+  // Delivered lines are only read once their 7-day return window has closed
+  it('reads delivered lines whose return window has closed for payout', async () => {
+    const before = Date.now();
+
+    await service.run();
+
+    const [{ where }] = repository.find.mock.calls[0] as [
+      { where: Record<string, unknown>[] },
+    ];
+    expect(where[1]).toEqual({
+      status: ItemStatus.DELIVERED,
+      refundedAt: IsNull(),
+      paidOutAt: IsNull(),
+      deliveredAt: LessThanOrEqual(expect.any(Date) as unknown as Date),
+    });
+    const cutoff = (where[1].deliveredAt as { value: Date }).value.getTime();
+    expect(before - cutoff).toBeGreaterThanOrEqual(7 * 24 * 60 * 60 * 1000);
+    expect(before - cutoff).toBeLessThan(7 * 24 * 60 * 60 * 1000 + 5000);
+  });
+
+  it('marks those lines paid out, guarded on them staying unrefunded', async () => {
+    repository.find.mockResolvedValue([line('item-1', ItemStatus.DELIVERED)]);
+
+    const result = await service.run();
+
+    expect(result.paidOut).toBe(1);
+    expect(repository.update).toHaveBeenCalledWith(
+      {
+        id: In(['item-1']),
+        status: ItemStatus.DELIVERED,
+        refundedAt: IsNull(),
+        paidOutAt: IsNull(),
+      },
+      { paidOutAt: expect.any(Date) as unknown as Date },
+    );
+  });
+
+  it('pays out nothing on a disputed or refunded order', async () => {
+    repository.find.mockResolvedValue([
+      line('item-1', ItemStatus.DELIVERED, disputed),
+      line('item-2', ItemStatus.DELIVERED, {
+        paymentStatus: PaymentStatus.REFUNDED,
+      }),
+    ]);
+
+    const result = await service.run();
+
+    expect(result.paidOut).toBe(0);
+    expect(repository.update).not.toHaveBeenCalled();
   });
 
   it('never throws from the scheduled run', async () => {

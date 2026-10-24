@@ -16,6 +16,7 @@ import { getPrimaryAppUrl } from 'src/common/utils/app-url';
 import { EmailService } from 'src/email/email.service';
 import { User } from 'src/users/entities/user/user.entity';
 import { UsersService } from 'src/users/users.service';
+import { DEMO_ACCOUNTS, DemoRole } from './demo-accounts';
 import { EmailVerificationService } from './email-verification.service';
 import {
   AccessTokenPayload,
@@ -115,6 +116,24 @@ export class AuthService {
         emailVerifiedAt: user.emailVerifiedAt ?? null,
       },
     };
+  }
+
+  // Signs in as a seeded demo account without its password, so portfolio
+  // visitors can try every role in one click. Off unless
+  // DEMO_LOGIN_ENABLED=true, and then it reads as a missing route: anyone
+  // can act as these accounts, admin included, so it belongs only on a
+  // deployment whose data is disposable (Stripe in test mode).
+  async demoLogin(role: DemoRole) {
+    if (this.configService.get<string>('DEMO_LOGIN_ENABLED') !== 'true') {
+      throw new NotFoundException('Cannot POST /auth/demo-login');
+    }
+    const user = await this.usersService.findByEmail(DEMO_ACCOUNTS[role]);
+    if (!user) {
+      throw new NotFoundException(
+        `The demo ${role} account does not exist; run the seed`,
+      );
+    }
+    return this.login(user);
   }
 
   // Refresh tokens are single-use: each call retires the presented token and

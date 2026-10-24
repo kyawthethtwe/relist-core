@@ -6,7 +6,6 @@ import { Product } from './entities/product.entity';
 import { ProductsController } from './products.controller';
 import { ProductsService } from './products.service';
 import { ProductCacheService } from './services/product-cache.service';
-import { ProductIndexingService } from './services/product-indexing.service';
 import { LruMemoryStore } from './services/lru-memory-store';
 import { ImagesModule } from '../images/images.module';
 import { CategoryModule } from '../category/category.module';
@@ -29,7 +28,7 @@ import { TransactionItem } from '../transaction/entities/transaction-item.entity
     CategoryModule,
   ],
   controllers: [ProductsController],
-  providers: [ProductsService, ProductCacheService, ProductIndexingService],
-  exports: [ProductsService, ProductCacheService, ProductIndexingService],
+  providers: [ProductsService, ProductCacheService],
+  exports: [ProductsService, ProductCacheService],
 })
 export class ProductsModule {}

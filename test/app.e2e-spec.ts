@@ -80,6 +80,7 @@ describe('Critical Flows (e2e)', () => {
   let httpServer: Parameters<typeof request>[0];
   let authService: {
     refreshToken: jest.Mock;
+    demoLogin: jest.Mock;
   };
   let transactionService: {
     createTransaction: jest.Mock;
@@ -104,6 +105,7 @@ describe('Critical Flows (e2e)', () => {
   beforeAll(async () => {
     authService = {
       refreshToken: jest.fn(),
+      demoLogin: jest.fn(),
     };
 
     transactionService = {
@@ -287,6 +289,40 @@ describe('Critical Flows (e2e)', () => {
 
   afterAll(async () => {
     await app.close();
+  });
+
+  describe('Demo login', () => {
+    it('signs in as a demo role and sets the auth cookies', async () => {
+      authService.demoLogin.mockResolvedValue({
+        access_token: 'demo-access',
+        refresh_token: 'demo-refresh',
+        user: { id: 'buyer-1', role: UserRole.USER },
+      });
+
+      const response = await request(httpServer)
+        .post('/auth/demo-login')
+        .send({ role: 'buyer' })
+        .expect(201);
+
+      expect(authService.demoLogin).toHaveBeenCalledWith('buyer');
+      expect(response.body).toEqual({
+        user: { id: 'buyer-1', role: UserRole.USER },
+      });
+      expect(response.headers['set-cookie']?.[0]).toContain(
+        'access_token=demo-access',
+      );
+    });
+
+    it.each([{}, { role: 'superadmin' }])(
+      'returns 400 for an unknown role (%j)',
+      async (body) => {
+        await request(httpServer)
+          .post('/auth/demo-login')
+          .send(body)
+          .expect(400);
+        expect(authService.demoLogin).not.toHaveBeenCalled();
+      },
+    );
   });
 
   describe('Auth refresh flow', () => {

@@ -497,11 +497,7 @@ describe('ProductsService', () => {
       },
     );
 
-    it.each([
-      ProductStatus.HIDDEN,
-      ProductStatus.PENDING_REVIEW,
-      ProductStatus.EXPIRED,
-    ])(
+    it.each([ProductStatus.HIDDEN])(
       'returns 404 for a %s listing to anyone but its seller or an admin',
       async (status) => {
         productRepository.findOne?.mockResolvedValue(makeProduct({ status }));

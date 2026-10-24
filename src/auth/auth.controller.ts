@@ -23,6 +23,7 @@ import { User } from '../users/entities/user/user.entity';
 import { UsersService } from '../users/users.service';
 import { AuthService } from './auth.service';
 import { Public } from './decorators/public.decorator';
+import { DemoLoginDto } from './dto/demo-login.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { LoginDto } from './dto/login.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
@@ -68,6 +69,26 @@ export class AuthController {
     // loginDto is used for Swagger documentation
     // Actual validation happens in LocalAuthGuard/LocalStrategy
     const result = await this.authService.login(req.user);
+    this.setAuthCookies(res, result.access_token, result.refresh_token);
+    return { user: result.user };
+  }
+
+  // One-click sign-in as a seeded demo account (see AuthService.demoLogin);
+  // 404 unless DEMO_LOGIN_ENABLED=true
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Public()
+  @Post('demo-login')
+  @ApiOperation({ summary: 'Sign in as a seeded demo account' })
+  @ApiResponse({ status: 201, description: 'Login successful' })
+  @ApiResponse({
+    status: 404,
+    description: 'Demo sign-in is off, or the account was not seeded',
+  })
+  async demoLogin(
+    @Body() demoLoginDto: DemoLoginDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.authService.demoLogin(demoLoginDto.role);
     this.setAuthCookies(res, result.access_token, result.refresh_token);
     return { user: result.user };
   }
@@ -156,7 +177,7 @@ export class AuthController {
   }
 
   // Emails any address supplied, so an open loop here spams third parties
-  // and burns Resend quota
+  // and burns email quota
   @Throttle({ default: { limit: 3, ttl: 15 * 60_000 } })
   @Public()
   @Post('forgot-password')

@@ -26,9 +26,7 @@ export enum ProductStatus {
   ACTIVE = 'active',
   SOLD = 'sold',
   HIDDEN = 'hidden',
-  PENDING_REVIEW = 'pending_review',
   RESERVED = 'reserved',
-  EXPIRED = 'expired',
 }
 
 @Entity()

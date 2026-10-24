@@ -506,8 +506,15 @@ export class TransactionService {
       transaction.buyerId !== viewerId &&
       !!transaction.items?.some((item) => item.sellerId === viewerId);
 
+    // Postgres returns relation rows in no particular order, and an updated
+    // row tends to move, so lines are sorted (grouped by seller) to keep the
+    // order page from reshuffling after every action
     const items = transaction.items
       ?.filter((item) => !isSellerView || item.sellerId === viewerId)
+      .sort(
+        (a, b) =>
+          a.sellerId.localeCompare(b.sellerId) || a.id.localeCompare(b.id),
+      )
       .map(
         (item) =>
           ({
@@ -2133,8 +2140,7 @@ export class TransactionService {
   // A listing's status follows its stock through checkout: ACTIVE while units
   // are left, RESERVED while every remaining unit is held by an unpaid order,
   // SOLD once nothing is left and nothing is held. Only ACTIVE and RESERVED
-  // listings move — HIDDEN, PENDING_REVIEW, EXPIRED and a SOLD the seller set
-  // are someone's decision. Returns the ids whose status changed.
+  // listings move — HIDDEN and a SOLD the seller set are someone's decision. Returns the ids whose status changed.
   private async syncSaleStatus(
     manager: EntityManager,
     productIds: string[],
@@ -2408,7 +2414,8 @@ export class TransactionService {
     const windowCloses =
       new Date(item.deliveredAt).getTime() +
       TransactionService.RETURN_WINDOW_DAYS * 24 * 60 * 60 * 1000;
-    if (Date.now() > windowCloses) {
+    // A paid-out line is past its window by definition: payouts wait for it
+    if (item.paidOutAt || Date.now() > windowCloses) {
       throw new BadRequestException(
         `Items can only be returned within ${TransactionService.RETURN_WINDOW_DAYS} days of delivery`,
       );
@@ -2417,7 +2424,12 @@ export class TransactionService {
     // Guarded on the state checked above, so a refund that landed in
     // between is not followed by a second one for the same line
     const result = await this.transactionItemRepository.update(
-      { id: item.id, status: ItemStatus.DELIVERED, refundedAt: IsNull() },
+      {
+        id: item.id,
+        status: ItemStatus.DELIVERED,
+        refundedAt: IsNull(),
+        paidOutAt: IsNull(),
+      },
       {
         status: ItemStatus.RETURN_REQUESTED,
         returnRequestedAt: new Date(),

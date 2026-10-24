@@ -118,6 +118,11 @@ export class TransactionItem {
   @Column({ type: 'varchar', length: 500, nullable: true })
   returnReason: string | null;
 
+  // When the seller's payout (sellerPayout) was released: the delivery run
+  // sets it once the return window has closed. Simulated; no money moves.
+  @Column({ type: 'timestamp', nullable: true })
+  paidOutAt: Date | null;
+
   @BeforeInsert()
   @BeforeUpdate()
   calculateAmounts() {

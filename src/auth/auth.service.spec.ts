@@ -181,6 +181,59 @@ describe('AuthService', () => {
     });
   });
 
+  describe('demoLogin', () => {
+    const enableDemoLogin = () => {
+      const settings = configService.get.getMockImplementation() as (
+        key: string,
+      ) => string | undefined;
+      configService.get.mockImplementation((key: string) =>
+        key === 'DEMO_LOGIN_ENABLED' ? 'true' : settings(key),
+      );
+    };
+
+    // Off by default: anyone could act as the seeded admin
+    it('reads as a missing route unless DEMO_LOGIN_ENABLED is true', async () => {
+      await expect(service.demoLogin('admin')).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(usersService.findByEmail).not.toHaveBeenCalled();
+    });
+
+    it('starts a session for the seeded account of that role', async () => {
+      enableDemoLogin();
+      const seller = makeUser({ id: 'seller-1', email: 'seller1@revibe.dev' });
+      usersService.findByEmail.mockResolvedValue(seller);
+
+      const result = await service.demoLogin('seller');
+
+      expect(usersService.findByEmail).toHaveBeenCalledWith(
+        'seller1@revibe.dev',
+      );
+      expect(cacheManager.set).toHaveBeenCalledWith(
+        expect.stringMatching(/^refresh_token:seller-1:/),
+        expect.any(String),
+        expect.any(Number),
+      );
+      expect(result.user).toEqual(
+        expect.objectContaining({
+          id: 'seller-1',
+          email: 'seller1@revibe.dev',
+        }),
+      );
+    });
+
+    it('says so when the seed has not created the account', async () => {
+      enableDemoLogin();
+      usersService.findByEmail.mockResolvedValue(null);
+
+      await expect(service.demoLogin('buyer')).rejects.toThrow(
+        new NotFoundException(
+          'The demo buyer account does not exist; run the seed',
+        ),
+      );
+    });
+  });
+
   describe('login', () => {
     it('returns access/refresh tokens and stores the refresh token under a new session', async () => {
       const user = makeUser();

@@ -54,6 +54,7 @@ describe('AuthController', () => {
   let controller: AuthController;
   let authService: {
     login: jest.Mock;
+    demoLogin: jest.Mock;
     register: jest.Mock;
     refreshToken: jest.Mock;
     logout: jest.Mock;
@@ -68,6 +69,7 @@ describe('AuthController', () => {
     nodeEnv = 'test';
     authService = {
       login: jest.fn(),
+      demoLogin: jest.fn(),
       register: jest.fn(),
       refreshToken: jest.fn(),
       logout: jest.fn(),
@@ -165,6 +167,33 @@ describe('AuthController', () => {
         role: user.role,
       },
     });
+  });
+
+  it('demoLogin signs in as the chosen role and sets auth cookies', async () => {
+    const res = makeResponse();
+    authService.demoLogin.mockResolvedValue({
+      access_token: 'demo-access',
+      refresh_token: 'demo-refresh',
+      user: { id: 'buyer-1', role: UserRole.USER },
+    });
+
+    const result = await controller.demoLogin(
+      { role: 'buyer' },
+      res as unknown as Response,
+    );
+
+    expect(authService.demoLogin).toHaveBeenCalledWith('buyer');
+    expect(res.cookie).toHaveBeenCalledWith(
+      'access_token',
+      'demo-access',
+      expect.objectContaining({ httpOnly: true }),
+    );
+    expect(res.cookie).toHaveBeenCalledWith(
+      'refresh_token',
+      'demo-refresh',
+      expect.objectContaining({ httpOnly: true }),
+    );
+    expect(result).toEqual({ user: { id: 'buyer-1', role: UserRole.USER } });
   });
 
   // The frontend proxies the API under its own origin, so the cookies are

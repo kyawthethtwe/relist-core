@@ -163,22 +163,20 @@ describe('ProductsController', () => {
   });
 
   // ?status=hidden used to list every seller's hidden listings
-  it.each([
-    ProductStatus.HIDDEN,
-    ProductStatus.PENDING_REVIEW,
-    ProductStatus.EXPIRED,
-    ProductStatus.SOLD,
-  ])('findAll lists active products even when asked for %s', async (status) => {
-    const queryDto = { page: 1, limit: 20, status } as ProductQueryDto;
+  it.each([ProductStatus.HIDDEN, ProductStatus.SOLD])(
+    'findAll lists active products even when asked for %s',
+    async (status) => {
+      const queryDto = { page: 1, limit: 20, status } as ProductQueryDto;
 
-    await controller.findAll(queryDto, {
-      user: { id: 'user-1' } as User,
-    } as never);
+      await controller.findAll(queryDto, {
+        user: { id: 'user-1' } as User,
+      } as never);
 
-    expect(productsService.findAll).toHaveBeenCalledWith(
-      expect.objectContaining({ status: ProductStatus.ACTIVE }),
-    );
-  });
+      expect(productsService.findAll).toHaveBeenCalledWith(
+        expect.objectContaining({ status: ProductStatus.ACTIVE }),
+      );
+    },
+  );
 
   it('search delegates to advancedSearch', async () => {
     const dto: ProductSearchDto = { query: 'keyboard', page: 1, limit: 10 };
