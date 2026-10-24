@@ -62,9 +62,11 @@ export class UsersController {
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({ summary: 'Update current user profile' })
   @ApiResponse({ status: 200, description: 'Profile updated successfully' })
-  @ApiResponse({ status: 400, description: 'Invalid input' })
+  @ApiResponse({
+    status: 400,
+    description: 'Invalid input, or an email different from the current one',
+  })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
-  @ApiResponse({ status: 409, description: 'Email already in use' })
   updateMe(
     @Req() req: RequestWithUser,
     @Body(ValidationPipe) updateMeDto: UpdateMeDto,

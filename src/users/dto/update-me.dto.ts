@@ -51,7 +51,11 @@ export class UpdateMeDto {
   @MaxLength(100)
   name?: string;
 
-  @ApiPropertyOptional({ example: 'john@example.com' })
+  @ApiPropertyOptional({
+    example: 'john@example.com',
+    description:
+      'Accepted only when it matches the current address. Changing it goes through POST /auth/change-email.',
+  })
   @IsOptional()
   @IsEmail()
   email?: string;

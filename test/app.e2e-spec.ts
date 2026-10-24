@@ -16,6 +16,7 @@ import { JwtAuthGuard } from '../src/auth/guards/jwt-auth.guard';
 import { LocalAuthGuard } from '../src/auth/guards/local-auth.guard';
 import { StripeService } from '../src/stripe/stripe.service';
 import { StripeWebhookController } from '../src/stripe/stripe-webhook.controller';
+import { DeliverySimulationService } from '../src/transaction/delivery-simulation.service';
 import { TransactionController } from '../src/transaction/transaction.controller';
 import { TransactionService } from '../src/transaction/transaction.service';
 import { UserRole } from '../src/users/entities/user/user.entity';
@@ -79,6 +80,7 @@ describe('Critical Flows (e2e)', () => {
   let httpServer: Parameters<typeof request>[0];
   let authService: {
     refreshToken: jest.Mock;
+    demoLogin: jest.Mock;
   };
   let transactionService: {
     createTransaction: jest.Mock;
@@ -88,7 +90,9 @@ describe('Critical Flows (e2e)', () => {
     getSellerStats: jest.Mock;
     findOne: jest.Mock;
     cancelTransaction: jest.Mock;
-    updateTransactionItem: jest.Mock;
+    cancelTransactionItem: jest.Mock;
+    refundTransactionItem: jest.Mock;
+    requestReturn: jest.Mock;
     createPaymentIntent: jest.Mock;
     confirmPayment: jest.Mock;
     confirmPaymentFromWebhook: jest.Mock;
@@ -96,10 +100,12 @@ describe('Critical Flows (e2e)', () => {
   let stripeService: {
     constructWebhookEvent: jest.Mock;
   };
+  let deliverySimulationService: { run: jest.Mock };
 
   beforeAll(async () => {
     authService = {
       refreshToken: jest.fn(),
+      demoLogin: jest.fn(),
     };
 
     transactionService = {
@@ -160,19 +166,29 @@ describe('Critical Flows (e2e)', () => {
           };
         },
       ),
-      updateTransactionItem: jest.fn(
-        (itemId: string, requesterId: string, dto: Record<string, unknown>) => {
-          if (requesterId !== 'seller-1') {
-            throw new ForbiddenException(
-              'Only seller can update transaction item',
-            );
-          }
-          return {
-            id: itemId,
-            status: dto.status ?? 'processing',
-            trackingNumber: dto.trackingNumber ?? null,
-          };
-        },
+      cancelTransactionItem: jest.fn(
+        (itemId: string, requesterId: string, reason?: string) => ({
+          id: 'txn-1',
+          cancelledItemId: itemId,
+          requesterId,
+          reason: reason ?? null,
+        }),
+      ),
+      refundTransactionItem: jest.fn(
+        (itemId: string, requesterId: string, reason?: string) => ({
+          id: 'txn-1',
+          refundedItemId: itemId,
+          requesterId,
+          reason: reason ?? null,
+        }),
+      ),
+      requestReturn: jest.fn(
+        (itemId: string, requesterId: string, reason: string) => ({
+          id: 'txn-1',
+          returnRequestedItemId: itemId,
+          requesterId,
+          reason,
+        }),
       ),
       createPaymentIntent: jest.fn(
         (dto: { transactionId: string }, requesterId: string) => {
@@ -211,6 +227,14 @@ describe('Critical Flows (e2e)', () => {
     stripeService = {
       constructWebhookEvent: jest.fn(),
     };
+    deliverySimulationService = {
+      run: jest.fn(() => ({
+        delivered: 1,
+        shipped: 2,
+        returned: 0,
+        skipped: 0,
+      })),
+    };
 
     const moduleBuilder = Test.createTestingModule({
       controllers: [
@@ -223,6 +247,10 @@ describe('Critical Flows (e2e)', () => {
         { provide: UsersService, useValue: { getMe: jest.fn() } },
         { provide: TransactionService, useValue: transactionService },
         { provide: StripeService, useValue: stripeService },
+        {
+          provide: DeliverySimulationService,
+          useValue: deliverySimulationService,
+        },
         {
           provide: ConfigService,
           useValue: {
@@ -261,6 +289,40 @@ describe('Critical Flows (e2e)', () => {
 
   afterAll(async () => {
     await app.close();
+  });
+
+  describe('Demo login', () => {
+    it('signs in as a demo role and sets the auth cookies', async () => {
+      authService.demoLogin.mockResolvedValue({
+        access_token: 'demo-access',
+        refresh_token: 'demo-refresh',
+        user: { id: 'buyer-1', role: UserRole.USER },
+      });
+
+      const response = await request(httpServer)
+        .post('/auth/demo-login')
+        .send({ role: 'buyer' })
+        .expect(201);
+
+      expect(authService.demoLogin).toHaveBeenCalledWith('buyer');
+      expect(response.body).toEqual({
+        user: { id: 'buyer-1', role: UserRole.USER },
+      });
+      expect(response.headers['set-cookie']?.[0]).toContain(
+        'access_token=demo-access',
+      );
+    });
+
+    it.each([{}, { role: 'superadmin' }])(
+      'returns 400 for an unknown role (%j)',
+      async (body) => {
+        await request(httpServer)
+          .post('/auth/demo-login')
+          .send(body)
+          .expect(400);
+        expect(authService.demoLogin).not.toHaveBeenCalled();
+      },
+    );
   });
 
   describe('Auth refresh flow', () => {
@@ -427,6 +489,69 @@ describe('Critical Flows (e2e)', () => {
         .expect(400);
     });
 
+    const validItems = [
+      { productId: '3ec5b66d-6c3f-4684-9b62-06f05879ac8e', quantity: 1 },
+    ];
+
+    // A bare @ValidateNested accepted an order with no shipping address
+    it('returns 400 when shippingInfo is missing', async () => {
+      await request(httpServer)
+        .post('/transaction')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({ items: validItems })
+        .expect(400);
+      expect(transactionService.createTransaction).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a blank recipient', { recipientName: '   ' }],
+      ['an empty phone', { phone: '' }],
+      ['an address over 500 characters', { address: 'x'.repeat(501) }],
+      ['notes over 500 characters', { notes: 'x'.repeat(501) }],
+    ])('returns 400 for shipping info with %s', async (_case, override) => {
+      await request(httpServer)
+        .post('/transaction')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({
+          items: validItems,
+          shippingInfo: {
+            recipientName: 'John Doe',
+            phone: '+66123456789',
+            address: 'Bangkok',
+            ...override,
+          },
+        })
+        .expect(400);
+      expect(transactionService.createTransaction).not.toHaveBeenCalled();
+    });
+
+    it('trims shipping fields before storing them', async () => {
+      await request(httpServer)
+        .post('/transaction')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({
+          items: validItems,
+          shippingInfo: {
+            recipientName: '  John Doe ',
+            phone: '+66123456789',
+            address: 'Bangkok',
+          },
+        })
+        .expect(201);
+
+      expect(transactionService.createTransaction).toHaveBeenCalledWith(
+        'buyer-1',
+        expect.objectContaining({
+          shippingInfo: expect.objectContaining({
+            recipientName: 'John Doe',
+          }) as unknown,
+        }),
+      );
+    });
+
     it('injects buyerId into my-purchases query', async () => {
       const response = await request(httpServer)
         .get('/transaction/my-purchases')
@@ -575,47 +700,132 @@ describe('Critical Flows (e2e)', () => {
       });
     });
 
-    it('returns 400 when transaction item update payload is invalid', async () => {
+    it('returns 400 when the cancel reason is too long', async () => {
       await request(httpServer)
-        .patch('/transaction/item/item-1')
-        .set('Authorization', 'Bearer test-token')
-        .set('x-user-id', 'seller-1')
-        .send({ status: 'not-a-valid-status' })
-        .expect(400);
-    });
-
-    it('returns 403 when non-seller updates transaction item', async () => {
-      await request(httpServer)
-        .patch('/transaction/item/item-1')
+        .delete('/transaction/txn-1')
         .set('Authorization', 'Bearer test-token')
         .set('x-user-id', 'buyer-1')
-        .send({ status: 'shipped' })
-        .expect(403);
+        .send({ reason: 'x'.repeat(501) })
+        .expect(400);
+      expect(transactionService.cancelTransaction).not.toHaveBeenCalled();
     });
 
-    it('updates transaction item for seller', async () => {
+    it('cancels a transaction without a body', async () => {
+      await request(httpServer)
+        .delete('/transaction/txn-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .expect(200);
+
+      expect(transactionService.cancelTransaction).toHaveBeenCalledWith(
+        'txn-1',
+        'buyer-1',
+        undefined,
+      );
+    });
+
+    it('cancels one item for the buyer', async () => {
       const response = await request(httpServer)
+        .delete('/transaction/item/item-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({ reason: 'Too slow' })
+        .expect(200);
+
+      expect(transactionService.cancelTransactionItem).toHaveBeenCalledWith(
+        'item-1',
+        'buyer-1',
+        'Too slow',
+      );
+      // Not routed to the whole-order cancel
+      expect(transactionService.cancelTransaction).not.toHaveBeenCalled();
+      expect(response.body).toEqual(
+        expect.objectContaining({ cancelledItemId: 'item-1' }),
+      );
+    });
+
+    it('returns 400 when the item cancel reason is too long', async () => {
+      await request(httpServer)
+        .delete('/transaction/item/item-1')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({ reason: 'x'.repeat(501) })
+        .expect(400);
+      expect(transactionService.cancelTransactionItem).not.toHaveBeenCalled();
+    });
+
+    it('refunds one item', async () => {
+      await request(httpServer)
+        .post('/transaction/item/item-1/refund')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'admin-1')
+        .set('x-user-role', UserRole.ADMIN)
+        .send({ reason: 'Damaged' })
+        .expect(201);
+
+      expect(transactionService.refundTransactionItem).toHaveBeenCalledWith(
+        'item-1',
+        'admin-1',
+        'Damaged',
+      );
+    });
+
+    // Delivery is simulated, so sellers no longer set item statuses
+    it('has no seller route for updating an item', async () => {
+      await request(httpServer)
         .patch('/transaction/item/item-1')
         .set('Authorization', 'Bearer test-token')
         .set('x-user-id', 'seller-1')
-        .send({
-          status: 'shipped',
-          trackingNumber: 'TH123',
-        })
-        .expect(200);
+        .send({ status: 'shipped' })
+        .expect(404);
+    });
 
-      expect(transactionService.updateTransactionItem).toHaveBeenCalledWith(
+    it('requests a return for the buyer, with the trimmed reason', async () => {
+      const response = await request(httpServer)
+        .post('/transaction/item/item-1/return')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send({ reason: '  Not as described ' })
+        .expect(201);
+
+      expect(transactionService.requestReturn).toHaveBeenCalledWith(
         'item-1',
-        'seller-1',
-        expect.objectContaining({
-          status: 'shipped',
-          trackingNumber: 'TH123',
-        }),
+        'buyer-1',
+        'Not as described',
       );
+      expect(response.body).toEqual(
+        expect.objectContaining({ returnRequestedItemId: 'item-1' }),
+      );
+    });
+
+    it.each([
+      ['missing', {}],
+      ['blank', { reason: '   ' }],
+      ['too long', { reason: 'x'.repeat(501) }],
+    ])('returns 400 when the return reason is %s', async (_case, body) => {
+      await request(httpServer)
+        .post('/transaction/item/item-1/return')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'buyer-1')
+        .send(body)
+        .expect(400);
+      expect(transactionService.requestReturn).not.toHaveBeenCalled();
+    });
+
+    it('runs the delivery simulation on demand', async () => {
+      const response = await request(httpServer)
+        .post('/transaction/delivery/run')
+        .set('Authorization', 'Bearer test-token')
+        .set('x-user-id', 'admin-1')
+        .set('x-user-role', UserRole.ADMIN)
+        .expect(201);
+
+      expect(deliverySimulationService.run).toHaveBeenCalledTimes(1);
       expect(response.body).toEqual({
-        id: 'item-1',
-        status: 'shipped',
-        trackingNumber: 'TH123',
+        delivered: 1,
+        shipped: 2,
+        returned: 0,
+        skipped: 0,
       });
     });
   });

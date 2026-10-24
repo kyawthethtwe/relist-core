@@ -10,7 +10,7 @@ import {
   Min,
   IsUUID,
 } from 'class-validator';
-import { ProductCondition, ProductStatus } from '../entities/product.entity';
+import { ProductCondition } from '../entities/product.entity';
 
 export class ProductQueryDto {
   @IsOptional()
@@ -62,9 +62,9 @@ export class ProductQueryDto {
   @IsUUID()
   sellerId?: string;
 
-  @IsOptional()
-  @IsEnum(ProductStatus)
-  status?: ProductStatus = ProductStatus.ACTIVE;
+  // There is deliberately no status filter: public lists only ever show
+  // active listings, and ?status=hidden used to list everyone's hidden ones.
+  // Sellers see their other listings through /products/my-products.
 
   @IsOptional()
   @IsEnum(['price', 'createdAt', 'viewCount', 'relevance'])

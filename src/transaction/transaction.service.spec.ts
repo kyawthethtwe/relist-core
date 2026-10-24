@@ -1,6 +1,9 @@
 import {
   BadRequestException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -10,9 +13,11 @@ import Stripe from 'stripe';
 import {
   DataSource,
   In,
+  IsNull,
   LessThan,
   MoreThan,
   MoreThanOrEqual,
+  Not,
   Repository,
   UpdateResult,
 } from 'typeorm';
@@ -43,6 +48,31 @@ type MockedRepository<T extends object> = Partial<
 
 const toUpdateResult = (affected: number): UpdateResult =>
   ({ affected }) as UpdateResult;
+
+// What updateOpenItems' UPDATE … RETURNING hands back for these items
+const returnedRows = (...items: TransactionItem[]) => ({
+  raw: items.map(({ id, productId, sellerId, quantity }) => ({
+    id,
+    productId,
+    sellerId,
+    quantity,
+  })),
+});
+
+// Stripe turned the request down: nothing was applied
+const stripeRejection = () =>
+  new Stripe.errors.StripeInvalidRequestError({
+    type: 'invalid_request_error',
+    code: 'charge_disputed',
+    message: 'Charge has been disputed',
+  });
+
+// The request may have been applied: Stripe never answered
+const stripeTimeout = () =>
+  new Stripe.errors.StripeConnectionError({
+    type: 'api_error',
+    message: 'socket hang up',
+  });
 
 const makeUser = (overrides: Partial<User> = {}): User =>
   ({
@@ -126,7 +156,10 @@ const makeTransaction = (overrides: Partial<Transaction> = {}): Transaction => {
     cancellationReason: undefined,
     paymentMetadata: undefined as unknown as string,
     paymentIntentId: undefined as unknown as string,
-    expiresAt: new Date('2026-01-01T00:30:00.000Z'),
+    refundedAmount: 0,
+    paidAt: null,
+    // Far enough ahead that checkout code never treats it as expired
+    expiresAt: new Date('2099-01-01T00:30:00.000Z'),
     shippingInstructions: {
       recipientName: 'Buyer',
       phone: '+660000000',
@@ -159,6 +192,11 @@ const makeTransactionItem = (
   shippingMethod: undefined as unknown as string,
   shippedAt: undefined as unknown as Date,
   deliveredAt: undefined as unknown as Date,
+  refundedAt: null,
+  refundAmount: null,
+  returnRequestedAt: null,
+  returnReason: null,
+  paidOutAt: null,
   calculateAmounts: jest.fn(),
   ...overrides,
 });
@@ -187,6 +225,7 @@ describe('TransactionService', () => {
       update: jest.Mock;
       increment: jest.Mock;
       count: jest.Mock;
+      findOne: jest.Mock;
       createQueryBuilder: jest.Mock;
     };
   };
@@ -196,18 +235,35 @@ describe('TransactionService', () => {
     'update' | 'set' | 'where' | 'andWhere' | 'returning' | 'execute',
     jest.Mock
   >;
+  // updateOpenItems' UPDATE … RETURNING on transaction_item, reached through
+  // the same createQueryBuilder().update(TransactionItem); `execute`
+  // resolves the rows the statement changed
+  let itemUpdateQuery: Record<
+    'set' | 'where' | 'andWhere' | 'returning' | 'execute',
+    jest.Mock
+  >;
   let dataSourceManager: { createQueryBuilder: jest.Mock };
   let productCacheService: { invalidateProductCache: jest.Mock };
 
   beforeEach(async () => {
-    saleStatusQuery = {
-      update: jest.fn().mockReturnThis(),
+    itemUpdateQuery = {
       set: jest.fn().mockReturnThis(),
       where: jest.fn().mockReturnThis(),
       andWhere: jest.fn().mockReturnThis(),
       returning: jest.fn().mockReturnThis(),
       execute: jest.fn().mockResolvedValue({ raw: [] }),
     };
+    saleStatusQuery = {
+      update: jest.fn(),
+      set: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      returning: jest.fn().mockReturnThis(),
+      execute: jest.fn().mockResolvedValue({ raw: [] }),
+    };
+    saleStatusQuery.update.mockImplementation((target: unknown) =>
+      target === TransactionItem ? itemUpdateQuery : saleStatusQuery,
+    );
     dataSourceManager = {
       createQueryBuilder: jest.fn().mockReturnValue(saleStatusQuery),
     };
@@ -224,6 +280,8 @@ describe('TransactionService', () => {
         increment: jest.fn(),
         // No unpaid orders held by default; the cap has its own test
         count: jest.fn().mockResolvedValue(0),
+        // The row-locked re-read every refund flow starts with
+        findOne: jest.fn(),
         createQueryBuilder: jest.fn().mockReturnValue(saleStatusQuery),
       },
     };
@@ -520,6 +578,210 @@ describe('TransactionService', () => {
       // The seller keeps their own full record on their item
       expect(result.items[0].seller).toEqual(tx.items[0].seller);
     });
+
+    describe('for a seller who did not buy the order', () => {
+      const mixedOrder = (paymentStatus: PaymentStatus) =>
+        makeTransaction({
+          totalAmount: 340,
+          totalCommission: 17,
+          refundedAmount: 100,
+          paymentStatus,
+          paymentIntentId: 'pi_secret',
+          paymentMetadata: JSON.stringify({ chargeId: 'ch_1' }),
+          items: [
+            makeTransactionItem({
+              id: 'item-1',
+              sellerId: 'seller-1',
+              totalPrice: 240,
+              commissionAmount: 12,
+            }),
+            makeTransactionItem({
+              id: 'item-2',
+              sellerId: 'seller-2',
+              productId: 'product-2',
+              totalPrice: 100,
+              commissionAmount: 5,
+              status: ItemStatus.CANCELLED,
+              refundedAt: new Date(),
+              refundAmount: 100,
+            }),
+          ],
+        });
+
+      it('shows only their items, priced from those items', async () => {
+        transactionRepository.findOne?.mockResolvedValue(
+          mixedOrder(PaymentStatus.PAID),
+        );
+
+        const result = await service.findOne(
+          'txn-1',
+          'seller-1',
+          UserRole.USER,
+        );
+
+        expect(result.items.map((item) => item.id)).toEqual(['item-1']);
+        expect(result.totalAmount).toBe(240);
+        expect(result.totalCommission).toBe(12);
+        // The other seller's refund is not theirs either
+        expect(result.refundedAmount).toBe(0);
+        expect(result.fulfillment?.totalItems).toBe(1);
+      });
+
+      it('leaves out the payment details', async () => {
+        transactionRepository.findOne?.mockResolvedValue(
+          mixedOrder(PaymentStatus.PAID),
+        );
+
+        const result = await service.findOne(
+          'txn-1',
+          'seller-1',
+          UserRole.USER,
+        );
+        const body = JSON.parse(JSON.stringify(result)) as Record<
+          string,
+          unknown
+        >;
+
+        expect(body).not.toHaveProperty('paymentIntentId');
+        expect(body).not.toHaveProperty('paymentMetadata');
+        expect(body.shippingInstructions).toBeDefined();
+      });
+
+      it('hides the shipping address unless the order is paid', async () => {
+        transactionRepository.findOne?.mockResolvedValue(
+          mixedOrder(PaymentStatus.REFUNDED),
+        );
+
+        const result = await service.findOne(
+          'txn-1',
+          'seller-1',
+          UserRole.USER,
+        );
+
+        expect(result.shippingInstructions).toBeUndefined();
+      });
+
+      it('keeps the full order for the buyer and for admins', async () => {
+        transactionRepository.findOne?.mockResolvedValue(
+          mixedOrder(PaymentStatus.PAID),
+        );
+
+        const asBuyer = await service.findOne(
+          'txn-1',
+          'buyer-1',
+          UserRole.USER,
+        );
+        const asAdmin = await service.findOne(
+          'txn-1',
+          'admin-1',
+          UserRole.ADMIN,
+        );
+
+        for (const result of [asBuyer, asAdmin]) {
+          expect(result.items).toHaveLength(2);
+          expect(result.totalAmount).toBe(340);
+          expect(result.refundedAmount).toBe(100);
+          expect(result.paymentIntentId).toBe('pi_secret');
+        }
+      });
+
+      it('applies the same view to my-sales', async () => {
+        const qb = {
+          leftJoinAndSelect: jest.fn().mockReturnThis(),
+          andWhere: jest.fn().mockReturnThis(),
+          skip: jest.fn().mockReturnThis(),
+          take: jest.fn().mockReturnThis(),
+          orderBy: jest.fn().mockReturnThis(),
+          getManyAndCount: jest
+            .fn()
+            .mockResolvedValue([[mixedOrder(PaymentStatus.PAID)], 1]),
+        };
+        transactionRepository.createQueryBuilder?.mockReturnValue(qb);
+
+        const result = await service.findAll(
+          { sellerId: 'seller-2' },
+          'seller-2',
+          UserRole.USER,
+        );
+
+        expect(result.data[0].items.map((item) => item.id)).toEqual(['item-2']);
+        expect(result.data[0].totalAmount).toBe(100);
+        expect(result.data[0].refundedAmount).toBe(100);
+        expect(result.data[0].paymentIntentId).toBeUndefined();
+      });
+    });
+
+    // ColumnNumericTransformer parses a null numeric as NaN
+    it('reports a missing refund amount as null', async () => {
+      transactionRepository.findOne?.mockResolvedValue(
+        makeTransaction({
+          items: [makeTransactionItem({ refundAmount: NaN })],
+        }),
+      );
+
+      const result = await service.findOne('txn-1', 'buyer-1', UserRole.USER);
+
+      expect(result.items[0].refundAmount).toBeNull();
+    });
+  });
+
+  describe('getSaleItems', () => {
+    it("prices each order from the seller's own lines and trims it", async () => {
+      const own = makeTransactionItem({
+        id: 'item-1',
+        sellerId: 'seller-1',
+        totalPrice: 240,
+        commissionAmount: 12,
+      });
+      const ownSecond = makeTransactionItem({
+        id: 'item-3',
+        sellerId: 'seller-1',
+        totalPrice: 60,
+        commissionAmount: 3,
+      });
+      const order = makeTransaction({
+        totalAmount: 400,
+        paymentStatus: PaymentStatus.PENDING,
+        paymentIntentId: 'pi_secret',
+        paymentMetadata: '{}',
+        // The join brings only the seller's lines
+        items: [own, ownSecond],
+      });
+      const qb = {
+        leftJoinAndSelect: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        skip: jest.fn().mockReturnThis(),
+        take: jest.fn().mockReturnThis(),
+        orderBy: jest.fn().mockReturnThis(),
+        getManyAndCount: jest
+          .fn()
+          .mockResolvedValue([[{ ...own, transaction: order }], 1]),
+      };
+      transactionItemRepository.createQueryBuilder?.mockReturnValue(qb);
+
+      const result = await service.getSaleItems('seller-1', {});
+      const nested = result.data[0].transaction;
+
+      expect(qb.leftJoinAndSelect).toHaveBeenCalledWith(
+        'transaction.items',
+        'sellerItems',
+        'sellerItems.sellerId = :sellerId',
+        { sellerId: 'seller-1' },
+      );
+      expect(nested.totalAmount).toBe(300);
+      expect(nested.totalCommission).toBe(15);
+      expect(nested.items).toBeUndefined();
+      expect(nested.paymentIntentId).toBeUndefined();
+      expect(nested.paymentMetadata).toBeUndefined();
+      // Not paid yet: nothing to ship, so no address
+      expect(nested.shippingInstructions).toBeUndefined();
+      expect(nested.buyer).toEqual({
+        id: 'buyer-1',
+        name: 'Buyer',
+        avatarUrl: 'https://example.com/avatar.jpg',
+      });
+    });
   });
 
   describe('updateTransaction', () => {
@@ -541,13 +803,27 @@ describe('TransactionService', () => {
       );
     });
 
-    it('issues a Stripe refund when refunding a paid transaction', async () => {
-      const paidTx = makeTransaction({
+    const calledAt = (mock: jest.Mock) => mock.mock.invocationCallOrder[0];
+
+    const paidOrder = (overrides: Partial<Transaction> = {}) =>
+      makeTransaction({
         id: 'txn-1',
         totalAmount: 100,
         paymentIntentId: 'pi_done_123',
         paymentStatus: PaymentStatus.PAID,
+        ...overrides,
       });
+
+    const refundAsAdmin = (reason?: string) =>
+      service.updateTransaction(
+        'txn-1',
+        { paymentStatus: PaymentStatus.REFUNDED, cancellationReason: reason },
+        'admin-1',
+        UserRole.ADMIN,
+      );
+
+    it('issues a Stripe refund when refunding a paid transaction', async () => {
+      const paidTx = paidOrder();
       const refundedTx = makeTransaction({
         ...paidTx,
         paymentStatus: PaymentStatus.REFUNDED,
@@ -557,6 +833,7 @@ describe('TransactionService', () => {
         .spyOn(service, 'findOne')
         .mockResolvedValueOnce(paidTx)
         .mockResolvedValueOnce(refundedTx);
+      queryRunner.manager.findOne.mockResolvedValue(paidTx);
       stripeService.createRefund.mockResolvedValue({
         id: 're_admin_1',
         amount: 10000,
@@ -565,15 +842,20 @@ describe('TransactionService', () => {
       });
       queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
 
-      const result = await service.updateTransaction('txn-1', {
-        paymentStatus: PaymentStatus.REFUNDED,
-        cancellationReason: 'admin refund',
-      });
+      const result = await refundAsAdmin('admin refund');
 
       expect(stripeService.createRefund).toHaveBeenCalledWith({
         paymentId: 'pi_done_123',
         amount: 10000,
         reason: 'requested_by_customer',
+        metadata: {
+          transactionId: 'txn-1',
+          scope: 'order',
+          note: 'admin refund',
+        },
+        idempotencyKey: expect.stringMatching(
+          /^refund-txn-1-order-\d+$/,
+        ) as unknown as string,
       });
       expect(queryRunner.manager.update).toHaveBeenNthCalledWith(
         1,
@@ -581,6 +863,7 @@ describe('TransactionService', () => {
         { id: 'txn-1', paymentStatus: PaymentStatus.PAID },
         {
           paymentStatus: PaymentStatus.REFUNDED,
+          refundedAmount: 100,
           cancellationReason: 'admin refund',
         },
       );
@@ -595,7 +878,7 @@ describe('TransactionService', () => {
         id: 'item-1',
         productId: 'product-1',
         quantity: 2,
-        status: ItemStatus.PAID,
+        status: ItemStatus.PROCESSING,
       });
       const alreadyShipped = makeTransactionItem({
         id: 'item-2',
@@ -603,13 +886,7 @@ describe('TransactionService', () => {
         quantity: 1,
         status: ItemStatus.SHIPPED,
       });
-      const paidTx = makeTransaction({
-        id: 'txn-1',
-        totalAmount: 100,
-        paymentIntentId: 'pi_done_123',
-        paymentStatus: PaymentStatus.PAID,
-        items: [unshipped, alreadyShipped],
-      });
+      const paidTx = paidOrder({ items: [unshipped, alreadyShipped] });
 
       jest
         .spyOn(service, 'findOne')
@@ -617,27 +894,41 @@ describe('TransactionService', () => {
         .mockResolvedValueOnce(
           makeTransaction({ ...paidTx, paymentStatus: PaymentStatus.REFUNDED }),
         );
-      stripeService.createRefund.mockResolvedValue({
-        id: 're_admin_1',
-        amount: 10000,
-        status: 'succeeded',
-        reason: 'requested_by_customer',
-      });
+      queryRunner.manager.findOne.mockResolvedValue(paidTx);
+      stripeService.createRefund.mockResolvedValue({ id: 're_admin_1' });
       queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
-      queryRunner.manager.increment.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute
+        .mockResolvedValueOnce(returnedRows(unshipped))
+        .mockResolvedValueOnce(returnedRows(alreadyShipped));
 
-      await service.updateTransaction('txn-1', {
-        paymentStatus: PaymentStatus.REFUNDED,
+      await refundAsAdmin();
+
+      // Unshipped lines are cancelled and stamped refunded...
+      expect(itemUpdateQuery.set).toHaveBeenNthCalledWith(1, {
+        status: ItemStatus.CANCELLED,
+        refundedAt: expect.any(Date) as unknown as Date,
+        refundAmount: expect.any(Function) as unknown as () => string,
       });
-
-      expect(queryRunner.manager.update).toHaveBeenNthCalledWith(
+      expect(itemUpdateQuery.where).toHaveBeenNthCalledWith(
+        1,
+        'status IN (:...statuses)',
+        { statuses: [ItemStatus.PENDING, ItemStatus.PROCESSING] },
+      );
+      // ...shipped ones keep their status and are only stamped
+      expect(itemUpdateQuery.set).toHaveBeenNthCalledWith(2, {
+        refundedAt: expect.any(Date) as unknown as Date,
+        refundAmount: expect.any(Function) as unknown as () => string,
+      });
+      expect(itemUpdateQuery.where).toHaveBeenNthCalledWith(
         2,
-        TransactionItem,
+        'status IN (:...statuses)',
         {
-          transactionId: 'txn-1',
-          status: In([ItemStatus.PENDING, ItemStatus.PAID]),
+          statuses: [
+            ItemStatus.SHIPPED,
+            ItemStatus.DELIVERED,
+            ItemStatus.RETURN_REQUESTED,
+          ],
         },
-        { status: ItemStatus.CANCELLED },
       );
       // Only the unshipped item returns to stock; shipped goods are gone
       expect(queryRunner.manager.increment).toHaveBeenCalledTimes(1);
@@ -646,6 +937,262 @@ describe('TransactionService', () => {
         { id: 'product-1' },
         'quantity',
         2,
+      );
+    });
+
+    // The refund used to run inside the open DB transaction: if the commit
+    // failed after Stripe had refunded, the order stayed PAID. Now the
+    // state change commits first, and the stock only comes back once the
+    // money did.
+    it('commits the refunded state before calling Stripe, and restocks after', async () => {
+      const unshipped = makeTransactionItem({ status: ItemStatus.PROCESSING });
+      const paidTx = paidOrder({ items: [unshipped] });
+      jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+      queryRunner.manager.findOne.mockResolvedValue(paidTx);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute.mockResolvedValueOnce(returnedRows(unshipped));
+      stripeService.createRefund.mockResolvedValue({ id: 're_1' });
+
+      await refundAsAdmin();
+
+      expect(calledAt(queryRunner.commitTransaction)).toBeLessThan(
+        calledAt(stripeService.createRefund),
+      );
+      expect(calledAt(queryRunner.manager.increment)).toBeGreaterThan(
+        calledAt(stripeService.createRefund),
+      );
+      // Paying back, recording the refund and restocking: three commits
+      expect(queryRunner.commitTransaction).toHaveBeenCalledTimes(3);
+      expect(queryRunner.rollbackTransaction).not.toHaveBeenCalled();
+    });
+
+    it('records the Stripe refund on the order after it went through', async () => {
+      const paidTx = paidOrder({
+        paymentMetadata: JSON.stringify({ id: 'pi_done_123', paidAt: 'x' }),
+      });
+      jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+      queryRunner.manager.findOne.mockResolvedValue(paidTx);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      stripeService.createRefund.mockResolvedValue({
+        id: 're_1',
+        amount: 10000,
+        status: 'succeeded',
+      });
+
+      await refundAsAdmin();
+
+      const metadataCall = (
+        queryRunner.manager.update.mock.calls as [
+          unknown,
+          unknown,
+          { paymentMetadata?: string },
+        ][]
+      ).find((call) => call[2].paymentMetadata);
+      const metadata = JSON.parse(
+        metadataCall?.[2].paymentMetadata ?? '{}',
+      ) as {
+        id?: string;
+        refunds?: Record<string, { id?: string; idempotencyKey?: string }>;
+      };
+      // Existing keys survive; the refund lands under its scope
+      expect(metadata.id).toBe('pi_done_123');
+      expect(metadata.refunds?.order?.id).toBe('re_1');
+      expect(metadata.refunds?.order?.idempotencyKey).toMatch(
+        /^refund-txn-1-order-/,
+      );
+    });
+
+    it('refunds only what the order still holds', async () => {
+      // An item refund already returned 40 of the 100
+      const paidTx = paidOrder({ refundedAmount: 40 });
+      jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+      queryRunner.manager.findOne.mockResolvedValue(paidTx);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      stripeService.createRefund.mockResolvedValue({ id: 're_1' });
+
+      await refundAsAdmin();
+
+      expect(stripeService.createRefund).toHaveBeenCalledWith(
+        expect.objectContaining({ amount: 6000 }),
+      );
+      expect(queryRunner.manager.update).toHaveBeenNthCalledWith(
+        1,
+        Transaction,
+        { id: 'txn-1', paymentStatus: PaymentStatus.PAID },
+        expect.objectContaining({ refundedAmount: 100 }),
+      );
+    });
+
+    it('closes the order without calling Stripe when nothing is left to refund', async () => {
+      const paidTx = paidOrder({ refundedAmount: 100 });
+      jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+      queryRunner.manager.findOne.mockResolvedValue(paidTx);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+
+      await refundAsAdmin();
+
+      expect(stripeService.createRefund).not.toHaveBeenCalled();
+    });
+
+    // The admin refund restocked every item it had read as unshipped. One
+    // that shipped (or was cancelled) in the meantime is not in the
+    // RETURNING rows, so its stock is left alone.
+    it('restocks only the rows the cancel actually changed', async () => {
+      const first = makeTransactionItem({
+        id: 'item-1',
+        productId: 'product-1',
+        status: ItemStatus.PROCESSING,
+      });
+      const shippedMeanwhile = makeTransactionItem({
+        id: 'item-2',
+        productId: 'product-2',
+        status: ItemStatus.PROCESSING,
+      });
+      const paidTx = paidOrder({ items: [first, shippedMeanwhile] });
+      jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+      queryRunner.manager.findOne.mockResolvedValue(paidTx);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute.mockResolvedValueOnce(returnedRows(first));
+      stripeService.createRefund.mockResolvedValue({ id: 're_1' });
+
+      await refundAsAdmin();
+
+      expect(queryRunner.manager.increment).toHaveBeenCalledTimes(1);
+      expect(queryRunner.manager.increment).toHaveBeenCalledWith(
+        Product,
+        { id: 'product-1' },
+        'quantity',
+        2,
+      );
+    });
+
+    it('refuses when another flow closed the order since it was read', async () => {
+      const paidTx = paidOrder();
+      jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+      queryRunner.manager.findOne.mockResolvedValue(
+        makeTransaction({ ...paidTx, paymentStatus: PaymentStatus.REFUNDED }),
+      );
+
+      await expect(refundAsAdmin()).rejects.toThrow(
+        new BadRequestException(
+          'Transaction is no longer refundable in its current state',
+        ),
+      );
+      expect(queryRunner.manager.update).not.toHaveBeenCalled();
+      expect(stripeService.createRefund).not.toHaveBeenCalled();
+    });
+
+    describe('when Stripe refuses the refund', () => {
+      const unshipped = makeTransactionItem({
+        id: 'item-1',
+        status: ItemStatus.PROCESSING,
+      });
+      const shipped = makeTransactionItem({
+        id: 'item-2',
+        productId: 'product-2',
+        status: ItemStatus.SHIPPED,
+      });
+
+      beforeEach(() => {
+        const paidTx = paidOrder({ items: [unshipped, shipped] });
+        jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+        // First the order as checkout left it, then as the refund left it
+        queryRunner.manager.findOne
+          .mockResolvedValueOnce(paidTx)
+          .mockResolvedValue(
+            makeTransaction({
+              ...paidTx,
+              paymentStatus: PaymentStatus.REFUNDED,
+              refundedAmount: 100,
+            }),
+          );
+        queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+        itemUpdateQuery.execute
+          .mockResolvedValueOnce(returnedRows(unshipped))
+          .mockResolvedValueOnce(returnedRows(shipped));
+        stripeService.createRefund.mockRejectedValue(stripeRejection());
+      });
+
+      it('restores the order exactly as it was and reports the failure', async () => {
+        await expect(refundAsAdmin('admin refund')).rejects.toThrow(
+          new BadRequestException('Refund failed: Charge has been disputed'),
+        );
+
+        expect(queryRunner.manager.update).toHaveBeenCalledWith(
+          Transaction,
+          'txn-1',
+          {
+            refundedAmount: 0,
+            paymentStatus: PaymentStatus.PAID,
+            cancellationReason: expect.any(Function) as unknown as () => string,
+          },
+        );
+        expect(queryRunner.manager.update).toHaveBeenCalledWith(
+          TransactionItem,
+          { id: In(['item-1']), status: ItemStatus.CANCELLED },
+          {
+            status: ItemStatus.PROCESSING,
+            refundedAt: null,
+            refundAmount: null,
+          },
+        );
+        expect(queryRunner.manager.update).toHaveBeenCalledWith(
+          TransactionItem,
+          { id: In(['item-2']) },
+          { refundedAt: null, refundAmount: null },
+        );
+      });
+
+      it('never restocks, since no money went back', async () => {
+        await expect(refundAsAdmin()).rejects.toThrow(BadRequestException);
+        expect(queryRunner.manager.increment).not.toHaveBeenCalled();
+      });
+    });
+
+    // A dropped connection or a 5xx may hide a refund Stripe did apply.
+    // Reverting would leave the order PAID for money that went back.
+    it('keeps the order refunded and flags it when the outcome is unknown', async () => {
+      const unshipped = makeTransactionItem({ status: ItemStatus.PROCESSING });
+      const paidTx = paidOrder({ items: [unshipped] });
+      jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+      queryRunner.manager.findOne.mockResolvedValue(paidTx);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute.mockResolvedValueOnce(returnedRows(unshipped));
+      stripeService.createRefund.mockRejectedValue(stripeTimeout());
+
+      const failure = (await refundAsAdmin().catch(
+        (error: unknown) => error,
+      )) as HttpException;
+
+      expect(failure).toBeInstanceOf(HttpException);
+      expect(failure.getStatus()).toBe(HttpStatus.BAD_GATEWAY);
+      expect(queryRunner.manager.update).not.toHaveBeenCalledWith(
+        Transaction,
+        'txn-1',
+        expect.objectContaining({ paymentStatus: PaymentStatus.PAID }),
+      );
+      expect(queryRunner.manager.increment).not.toHaveBeenCalled();
+
+      const metadataCall = (
+        queryRunner.manager.update.mock.calls as [
+          unknown,
+          unknown,
+          { paymentMetadata?: string },
+        ][]
+      ).find((call) => call[2].paymentMetadata);
+      const metadata = JSON.parse(
+        metadataCall?.[2].paymentMetadata ?? '{}',
+      ) as {
+        refunds?: Record<
+          string,
+          { status?: string; needsManualReconciliation?: boolean }
+        >;
+      };
+      expect(metadata.refunds?.order).toEqual(
+        expect.objectContaining({
+          status: 'unknown',
+          needsManualReconciliation: true,
+        }),
       );
     });
 
@@ -900,6 +1447,171 @@ describe('TransactionService', () => {
       expect(stripeService.createCustomer).not.toHaveBeenCalled();
       expect(userRepository.update).not.toHaveBeenCalled();
     });
+
+    const pendingWithIntent = (overrides: Partial<Transaction> = {}) =>
+      makeTransaction({
+        id: 'txn-1',
+        buyer: makeUser({ id: 'buyer-1', stripeCustomerId: 'cus_existing' }),
+        totalAmount: 240,
+        paymentIntentId: 'pi_live',
+        paymentStatus: PaymentStatus.PENDING,
+        ...overrides,
+      });
+
+    it('refuses an order already past expiresAt', async () => {
+      jest.spyOn(service, 'findOneEntity').mockResolvedValue(
+        pendingWithIntent({
+          expiresAt: new Date(Date.now() - 60_000),
+        }),
+      );
+
+      await expect(
+        service.createPaymentIntent(paymentIntentDto, 'buyer-1'),
+      ).rejects.toThrow(new BadRequestException('Transaction has expired'));
+      expect(stripeService.createPaymentIntent).not.toHaveBeenCalled();
+    });
+
+    // A new intent per click left several live ones for one order; paying
+    // an older one got it refunded as superseded
+    it('hands out the current intent again while it can still be paid', async () => {
+      jest
+        .spyOn(service, 'findOneEntity')
+        .mockResolvedValue(pendingWithIntent());
+      stripeService.retrievePaymentIntent.mockResolvedValue({
+        id: 'pi_live',
+        status: 'requires_payment_method',
+        amount: 24000,
+        client_secret: 'secret_live',
+      });
+
+      const result = await service.createPaymentIntent(
+        paymentIntentDto,
+        'buyer-1',
+      );
+
+      expect(result).toEqual({
+        clientSecret: 'secret_live',
+        transactionId: 'txn-1',
+      });
+      expect(stripeService.createPaymentIntent).not.toHaveBeenCalled();
+      expect(transactionRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('refuses to replace an intent whose payment is already moving', async () => {
+      jest
+        .spyOn(service, 'findOneEntity')
+        .mockResolvedValue(pendingWithIntent());
+      stripeService.retrievePaymentIntent.mockResolvedValue({
+        id: 'pi_live',
+        status: 'processing',
+        amount: 24000,
+      });
+
+      await expect(
+        service.createPaymentIntent(paymentIntentDto, 'buyer-1'),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'A payment for this order is already being processed',
+        ),
+      );
+      expect(stripeService.createPaymentIntent).not.toHaveBeenCalled();
+    });
+
+    it('replaces a dead intent under a key that names the one it replaces', async () => {
+      jest
+        .spyOn(service, 'findOneEntity')
+        .mockResolvedValue(pendingWithIntent());
+      stripeService.retrievePaymentIntent.mockResolvedValue({
+        id: 'pi_live',
+        status: 'canceled',
+        amount: 24000,
+      });
+      stripeService.createPaymentIntent.mockResolvedValue({
+        id: 'pi_next',
+        client_secret: 'secret_next',
+      });
+      transactionRepository.update?.mockResolvedValue(toUpdateResult(1));
+
+      await service.createPaymentIntent(paymentIntentDto, 'buyer-1');
+
+      expect(stripeService.createPaymentIntent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          idempotencyKey: 'pi-txn-1-pi_live-cus_existing',
+        }),
+      );
+      // Already dead: nothing to cancel
+      expect(stripeService.cancelPaymentIntent).not.toHaveBeenCalled();
+    });
+
+    it('cancels a live intent it replaced for a different amount', async () => {
+      jest
+        .spyOn(service, 'findOneEntity')
+        .mockResolvedValue(pendingWithIntent());
+      stripeService.retrievePaymentIntent.mockResolvedValue({
+        id: 'pi_live',
+        status: 'requires_payment_method',
+        amount: 99,
+      });
+      stripeService.createPaymentIntent.mockResolvedValue({
+        id: 'pi_next',
+        client_secret: 'secret_next',
+      });
+      transactionRepository.update?.mockResolvedValue(toUpdateResult(1));
+
+      const result = await service.createPaymentIntent(
+        paymentIntentDto,
+        'buyer-1',
+      );
+
+      expect(result.clientSecret).toBe('secret_next');
+      expect(stripeService.cancelPaymentIntent).toHaveBeenCalledWith('pi_live');
+    });
+
+    it('mints a new intent when Stripe no longer has the stored one', async () => {
+      jest
+        .spyOn(service, 'findOneEntity')
+        .mockResolvedValue(pendingWithIntent());
+      stripeService.retrievePaymentIntent.mockRejectedValue(
+        new Stripe.errors.StripeInvalidRequestError({
+          type: 'invalid_request_error',
+          code: 'resource_missing',
+          message: "No such payment_intent: 'pi_live'",
+        }),
+      );
+      stripeService.createPaymentIntent.mockResolvedValue({
+        id: 'pi_next',
+        client_secret: 'secret_next',
+      });
+      transactionRepository.update?.mockResolvedValue(toUpdateResult(1));
+
+      const result = await service.createPaymentIntent(
+        paymentIntentDto,
+        'buyer-1',
+      );
+
+      expect(result.clientSecret).toBe('secret_next');
+    });
+
+    it('sends an idempotency key for a first intent', async () => {
+      const firstAttempt = pendingWithIntent({
+        paymentIntentId: undefined as unknown as string,
+      });
+      jest.spyOn(service, 'findOneEntity').mockResolvedValue(firstAttempt);
+      stripeService.createPaymentIntent.mockResolvedValue({
+        id: 'pi_first',
+        client_secret: 'secret_first',
+      });
+      transactionRepository.update?.mockResolvedValue(toUpdateResult(1));
+
+      await service.createPaymentIntent(paymentIntentDto, 'buyer-1');
+
+      expect(stripeService.retrievePaymentIntent).not.toHaveBeenCalled();
+      expect(stripeService.createPaymentIntent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          idempotencyKey: 'pi-txn-1-none-cus_existing',
+        }),
+      );
+    });
   });
 
   describe('confirmPayment', () => {
@@ -955,13 +1667,14 @@ describe('TransactionService', () => {
         },
         expect.objectContaining({
           paymentStatus: PaymentStatus.PAID,
+          paidAt: expect.any(Date) as unknown as Date,
         }),
       );
       expect(queryRunner.manager.update).toHaveBeenNthCalledWith(
         2,
         TransactionItem,
         { transactionId: tx.id, status: ItemStatus.PENDING },
-        { status: ItemStatus.PAID },
+        { status: ItemStatus.PROCESSING },
       );
       expect(result.paymentStatus).toBe(PaymentStatus.PAID);
     });
@@ -1109,6 +1822,9 @@ describe('TransactionService', () => {
       expect(stripeService.createRefund).toHaveBeenCalledWith({
         paymentId: 'pi_123',
         reason: 'requested_by_customer',
+        metadata: { transactionId: 'txn-1', scope: 'orphaned-payment' },
+        // A redelivered event gets the same refund back, not a second one
+        idempotencyKey: 'orphan-refund-pi_123',
       });
 
       const [, patch] = transactionRepository.update?.mock.calls[0] as [
@@ -1137,10 +1853,12 @@ describe('TransactionService', () => {
 
       await service.confirmPaymentFromWebhook(pendingTx.id, 'pi_older');
 
-      expect(stripeService.createRefund).toHaveBeenCalledWith({
-        paymentId: 'pi_older',
-        reason: 'requested_by_customer',
-      });
+      expect(stripeService.createRefund).toHaveBeenCalledWith(
+        expect.objectContaining({
+          paymentId: 'pi_older',
+          idempotencyKey: 'orphan-refund-pi_older',
+        }),
+      );
       // The live intent must not be settled by the stale event
       expect(queryRunner.manager.update).not.toHaveBeenCalled();
     });
@@ -1198,10 +1916,8 @@ describe('TransactionService', () => {
         .spyOn(service, 'findOne')
         .mockResolvedValueOnce(pendingTx)
         .mockResolvedValueOnce(cancelledTx);
-      queryRunner.manager.update
-        .mockResolvedValueOnce(toUpdateResult(1))
-        .mockResolvedValueOnce(toUpdateResult(1));
-      queryRunner.manager.increment.mockResolvedValue(toUpdateResult(1));
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute.mockResolvedValueOnce(returnedRows(item));
 
       const result = await service.cancelTransaction(
         pendingTx.id,
@@ -1218,13 +1934,94 @@ describe('TransactionService', () => {
           cancellationReason: 'changed mind',
         },
       );
+      // Guarded: only lines still pending/paid are cancelled
+      expect(itemUpdateQuery.set).toHaveBeenCalledWith({
+        status: ItemStatus.CANCELLED,
+      });
+      expect(itemUpdateQuery.where).toHaveBeenCalledWith(
+        'status IN (:...statuses)',
+        { statuses: [ItemStatus.PENDING, ItemStatus.PROCESSING] },
+      );
       expect(queryRunner.manager.increment).toHaveBeenCalledWith(
         Product,
         { id: 'product-1' },
         'quantity',
         2,
       );
+      expect(stripeService.createRefund).not.toHaveBeenCalled();
       expect(result.paymentStatus).toBe(PaymentStatus.CANCELLED);
+    });
+
+    // Items were cancelled by transactionId with no status guard, so a line
+    // the seller shipped after the buyer's read was silently cancelled too
+    it('rolls back when a line changed since the buyer saw the order', async () => {
+      const first = makeTransactionItem({ id: 'item-1' });
+      const second = makeTransactionItem({
+        id: 'item-2',
+        productId: 'product-2',
+      });
+      const pendingTx = makeTransaction({
+        id: 'txn-1',
+        paymentStatus: PaymentStatus.PENDING,
+        items: [first, second],
+      });
+      jest.spyOn(service, 'findOne').mockResolvedValue(pendingTx);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute.mockResolvedValueOnce(returnedRows(first));
+
+      await expect(
+        service.cancelTransaction('txn-1', 'buyer-1'),
+      ).rejects.toThrow(
+        new BadRequestException(
+          'Transaction is no longer cancellable in its current state',
+        ),
+      );
+      expect(queryRunner.rollbackTransaction).toHaveBeenCalledTimes(1);
+      expect(queryRunner.commitTransaction).not.toHaveBeenCalled();
+      expect(queryRunner.manager.increment).not.toHaveBeenCalled();
+    });
+
+    it('cancels the payment intent of an unpaid order after committing', async () => {
+      const item = makeTransactionItem();
+      const pendingTx = makeTransaction({
+        id: 'txn-1',
+        paymentIntentId: 'pi_open',
+        paymentStatus: PaymentStatus.PENDING,
+        items: [item],
+      });
+      jest.spyOn(service, 'findOne').mockResolvedValue(pendingTx);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute.mockResolvedValueOnce(returnedRows(item));
+      stripeService.cancelPaymentIntent.mockResolvedValue({});
+
+      await service.cancelTransaction('txn-1', 'buyer-1');
+
+      expect(stripeService.cancelPaymentIntent).toHaveBeenCalledWith('pi_open');
+      expect(
+        stripeService.cancelPaymentIntent.mock.invocationCallOrder[0],
+      ).toBeGreaterThan(
+        queryRunner.commitTransaction.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('still cancels the order when its intent cannot be cancelled', async () => {
+      const item = makeTransactionItem();
+      const pendingTx = makeTransaction({
+        id: 'txn-1',
+        paymentIntentId: 'pi_open',
+        paymentStatus: PaymentStatus.PENDING,
+        items: [item],
+      });
+      jest.spyOn(service, 'findOne').mockResolvedValue(pendingTx);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute.mockResolvedValueOnce(returnedRows(item));
+      stripeService.cancelPaymentIntent.mockRejectedValue(
+        new Error('intent already succeeded'),
+      );
+
+      await expect(
+        service.cancelTransaction('txn-1', 'buyer-1'),
+      ).resolves.toBeDefined();
     });
 
     it('marks refunded, then refunds and records refund metadata', async () => {
@@ -1232,6 +2029,7 @@ describe('TransactionService', () => {
         transactionId: 'txn-1',
         productId: 'product-1',
         quantity: 1,
+        status: ItemStatus.PROCESSING,
       });
       const paidTx = makeTransaction({
         id: 'txn-1',
@@ -1250,6 +2048,7 @@ describe('TransactionService', () => {
         .spyOn(service, 'findOne')
         .mockResolvedValueOnce(paidTx)
         .mockResolvedValueOnce(refundedTx);
+      queryRunner.manager.findOne.mockResolvedValue(paidTx);
       stripeService.createRefund.mockResolvedValue({
         id: 're_123',
         amount: 10000,
@@ -1257,7 +2056,7 @@ describe('TransactionService', () => {
         reason: 'requested_by_customer',
       });
       queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
-      queryRunner.manager.increment.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute.mockResolvedValueOnce(returnedRows(item));
 
       await service.cancelTransaction(
         paidTx.id,
@@ -1265,11 +2064,13 @@ describe('TransactionService', () => {
         'buyer request',
       );
 
-      expect(stripeService.createRefund).toHaveBeenCalledWith({
-        paymentId: 'pi_paid_123',
-        amount: 10000,
-        reason: 'requested_by_customer',
-      });
+      expect(stripeService.createRefund).toHaveBeenCalledWith(
+        expect.objectContaining({
+          paymentId: 'pi_paid_123',
+          amount: 10000,
+          reason: 'requested_by_customer',
+        }),
+      );
 
       const updateCalls = queryRunner.manager.update.mock.calls as Array<
         [
@@ -1280,15 +2081,105 @@ describe('TransactionService', () => {
       >;
       // First update flips the payment status under the atomic guard...
       expect(updateCalls[0][2].paymentStatus).toBe(PaymentStatus.REFUNDED);
-      // ...and the refund metadata is written after the refund succeeds
+      // ...and is committed before Stripe is asked for the money
+      expect(
+        queryRunner.commitTransaction.mock.invocationCallOrder[0],
+      ).toBeLessThan(stripeService.createRefund.mock.invocationCallOrder[0]);
+      // The refund metadata is written after the refund succeeds
       const metadataPayload = updateCalls.find(
         (call) => call[2].paymentMetadata,
       )?.[2];
       const metadata = JSON.parse(metadataPayload?.paymentMetadata ?? '{}') as {
-        refund?: { id?: string; amount?: number };
+        refunds?: Record<string, { id?: string; amount?: number }>;
       };
-      expect(metadata.refund?.id).toBe('re_123');
-      expect(metadata.refund?.amount).toBe(10000);
+      expect(metadata.refunds?.order?.id).toBe('re_123');
+      expect(metadata.refunds?.order?.amount).toBe(10000);
+    });
+
+    // After an item cancellation took one line, cancelling the rest refunds
+    // only what the order still holds
+    it('refunds the remainder when part of the order was already refunded', async () => {
+      const refundedLine = makeTransactionItem({
+        id: 'item-1',
+        status: ItemStatus.CANCELLED,
+        refundedAt: new Date(),
+        refundAmount: 30,
+      });
+      const openLine = makeTransactionItem({
+        id: 'item-2',
+        productId: 'product-2',
+        status: ItemStatus.PROCESSING,
+      });
+      const paidTx = makeTransaction({
+        id: 'txn-1',
+        totalAmount: 100,
+        refundedAmount: 30,
+        paymentIntentId: 'pi_paid_123',
+        paymentStatus: PaymentStatus.PAID,
+        items: [refundedLine, openLine],
+      });
+      jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+      queryRunner.manager.findOne.mockResolvedValue(paidTx);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute.mockResolvedValueOnce(returnedRows(openLine));
+      stripeService.createRefund.mockResolvedValue({ id: 're_rest' });
+
+      await service.cancelTransaction('txn-1', 'buyer-1');
+
+      expect(stripeService.createRefund).toHaveBeenCalledWith(
+        expect.objectContaining({ amount: 7000 }),
+      );
+      expect(queryRunner.manager.increment).toHaveBeenCalledTimes(1);
+      expect(queryRunner.manager.increment).toHaveBeenCalledWith(
+        Product,
+        { id: 'product-2' },
+        'quantity',
+        2,
+      );
+    });
+
+    it('reverts a paid cancellation Stripe refused', async () => {
+      const item = makeTransactionItem({ status: ItemStatus.PROCESSING });
+      const paidTx = makeTransaction({
+        id: 'txn-1',
+        totalAmount: 100,
+        paymentIntentId: 'pi_paid_123',
+        paymentStatus: PaymentStatus.PAID,
+        items: [item],
+      });
+      jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+      queryRunner.manager.findOne
+        .mockResolvedValueOnce(paidTx)
+        .mockResolvedValue(
+          makeTransaction({
+            ...paidTx,
+            paymentStatus: PaymentStatus.REFUNDED,
+            refundedAmount: 100,
+          }),
+        );
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute.mockResolvedValueOnce(returnedRows(item));
+      stripeService.createRefund.mockRejectedValue(stripeRejection());
+
+      await expect(
+        service.cancelTransaction('txn-1', 'buyer-1', 'no longer needed'),
+      ).rejects.toThrow(
+        new BadRequestException('Refund failed: Charge has been disputed'),
+      );
+      expect(queryRunner.manager.update).toHaveBeenCalledWith(
+        Transaction,
+        'txn-1',
+        expect.objectContaining({
+          paymentStatus: PaymentStatus.PAID,
+          refundedAmount: 0,
+        }),
+      );
+      expect(queryRunner.manager.update).toHaveBeenCalledWith(
+        TransactionItem,
+        { id: In(['item-1']), status: ItemStatus.CANCELLED },
+        { status: ItemStatus.PROCESSING, refundedAt: null, refundAmount: null },
+      );
+      expect(queryRunner.manager.increment).not.toHaveBeenCalled();
     });
 
     it('rejects paid cancellation without paymentIntentId', async () => {
@@ -1308,159 +2199,6 @@ describe('TransactionService', () => {
     });
   });
 
-  describe('updateTransactionItem', () => {
-    const paidParent = () =>
-      makeTransaction({ paymentStatus: PaymentStatus.PAID });
-
-    it('allows a seller to ship a paid item directly and auto-sets shippedAt', async () => {
-      const paidItem = makeTransactionItem({
-        id: 'item-1',
-        sellerId: 'seller-1',
-        status: ItemStatus.PAID,
-        transaction: paidParent(),
-      });
-      const shippedItem = makeTransactionItem({
-        ...paidItem,
-        status: ItemStatus.SHIPPED,
-      });
-
-      transactionItemRepository.findOne
-        ?.mockResolvedValueOnce(paidItem)
-        .mockResolvedValueOnce(shippedItem);
-      transactionItemRepository.update?.mockResolvedValue(toUpdateResult(1));
-      // Not all items delivered, so the parent transaction stays as-is
-      transactionItemRepository.find?.mockResolvedValue([shippedItem]);
-
-      const result = await service.updateTransactionItem('item-1', 'seller-1', {
-        status: ItemStatus.SHIPPED,
-        trackingNumber: 'TH123',
-        shippingMethod: 'Grab Express',
-      });
-
-      expect(transactionItemRepository.update).toHaveBeenCalledWith(
-        'item-1',
-        expect.objectContaining({
-          status: ItemStatus.SHIPPED,
-          trackingNumber: 'TH123',
-          shippingMethod: 'Grab Express',
-          shippedAt: expect.any(Date) as unknown as Date,
-        }),
-      );
-      expect(result?.status).toBe(ItemStatus.SHIPPED);
-    });
-
-    // A seller who could set shippedAt themselves could backdate it past
-    // AUTO_DELIVER_DAYS and have autoDeliverShippedItems mark the order
-    // delivered within the hour — closing it without shipping anything.
-    it('ignores a client-supplied shippedAt and stamps the current time', async () => {
-      const paidItem = makeTransactionItem({
-        id: 'item-1',
-        sellerId: 'seller-1',
-        status: ItemStatus.PAID,
-        transaction: paidParent(),
-      });
-      transactionItemRepository.findOne
-        ?.mockResolvedValueOnce(paidItem)
-        .mockResolvedValueOnce(
-          makeTransactionItem({ ...paidItem, status: ItemStatus.SHIPPED }),
-        );
-      transactionItemRepository.update?.mockResolvedValue(toUpdateResult(1));
-
-      const before = Date.now();
-      await service.updateTransactionItem('item-1', 'seller-1', {
-        status: ItemStatus.SHIPPED,
-        // Backdated well beyond the auto-delivery cutoff
-        shippedAt: '2020-01-01T00:00:00.000Z',
-      } as Parameters<typeof service.updateTransactionItem>[2]);
-
-      const [, patch] = transactionItemRepository.update?.mock.calls[0] as [
-        string,
-        { shippedAt: Date },
-      ];
-      expect(patch.shippedAt).toBeInstanceOf(Date);
-      expect(patch.shippedAt.getTime()).toBeGreaterThanOrEqual(before);
-    });
-
-    // An admin refund leaves items PAID; without a parent guard the seller
-    // could keep shipping (and accruing payout) on a refunded order.
-    it('blocks shipping an item whose transaction was refunded', async () => {
-      const paidItem = makeTransactionItem({
-        id: 'item-1',
-        sellerId: 'seller-1',
-        status: ItemStatus.PAID,
-        transaction: makeTransaction({
-          paymentStatus: PaymentStatus.REFUNDED,
-        }),
-      });
-      transactionItemRepository.findOne?.mockResolvedValue(paidItem);
-
-      await expect(
-        service.updateTransactionItem('item-1', 'seller-1', {
-          status: ItemStatus.SHIPPED,
-        }),
-      ).rejects.toThrow(
-        new BadRequestException(
-          'Cannot update items on a transaction that is refunded',
-        ),
-      );
-      expect(transactionItemRepository.update).not.toHaveBeenCalled();
-    });
-
-    it('blocks sellers from setting DELIVERED (carrier flow owns it)', async () => {
-      const paidItem = makeTransactionItem({
-        id: 'item-1',
-        sellerId: 'seller-1',
-        status: ItemStatus.PAID,
-      });
-      transactionItemRepository.findOne?.mockResolvedValue(paidItem);
-
-      await expect(
-        service.updateTransactionItem('item-1', 'seller-1', {
-          status: ItemStatus.DELIVERED,
-        }),
-      ).rejects.toThrow(
-        new BadRequestException(
-          'Sellers can only mark items as shipped; delivery is confirmed automatically',
-        ),
-      );
-      expect(transactionItemRepository.update).not.toHaveBeenCalled();
-    });
-
-    it('rejects shipping an item that is not paid', async () => {
-      const pendingItem = makeTransactionItem({
-        id: 'item-1',
-        sellerId: 'seller-1',
-        status: ItemStatus.PENDING,
-      });
-      transactionItemRepository.findOne?.mockResolvedValue(pendingItem);
-
-      await expect(
-        service.updateTransactionItem('item-1', 'seller-1', {
-          status: ItemStatus.SHIPPED,
-        }),
-      ).rejects.toThrow(
-        new BadRequestException(
-          'Invalid item status transition from pending to shipped',
-        ),
-      );
-    });
-
-    it('blocks sellers from updating items they do not own', async () => {
-      const paidItem = makeTransactionItem({
-        id: 'item-1',
-        sellerId: 'seller-1',
-        status: ItemStatus.PAID,
-      });
-      transactionItemRepository.findOne?.mockResolvedValue(paidItem);
-
-      await expect(
-        service.updateTransactionItem('item-1', 'someone-else', {
-          status: ItemStatus.SHIPPED,
-        }),
-      ).rejects.toThrow(ForbiddenException);
-    });
-  });
-
   describe('fulfillment derivation', () => {
     const findAsAdmin = async (items: TransactionItem[]) => {
       const tx = makeTransaction({
@@ -1473,7 +2211,7 @@ describe('TransactionService', () => {
 
     it('is UNFULFILLED when no item has shipped', async () => {
       const result = await findAsAdmin([
-        makeTransactionItem({ status: ItemStatus.PAID }),
+        makeTransactionItem({ status: ItemStatus.PROCESSING }),
       ]);
       expect(result.fulfillmentStatus).toBe(FulfillmentStatus.UNFULFILLED);
     });
@@ -1481,7 +2219,7 @@ describe('TransactionService', () => {
     it('is IN_TRANSIT while any active item is shipped but not all delivered', async () => {
       const result = await findAsAdmin([
         makeTransactionItem({ id: 'item-1', status: ItemStatus.SHIPPED }),
-        makeTransactionItem({ id: 'item-2', status: ItemStatus.PAID }),
+        makeTransactionItem({ id: 'item-2', status: ItemStatus.PROCESSING }),
       ]);
       expect(result.fulfillmentStatus).toBe(FulfillmentStatus.IN_TRANSIT);
       expect(result.fulfillment).toEqual({
@@ -1500,12 +2238,74 @@ describe('TransactionService', () => {
       expect(result.fulfillmentStatus).toBe(FulfillmentStatus.DELIVERED);
     });
 
-    it('is CANCELLED when every item is cancelled or expired', async () => {
+    // Fulfillment follows the goods: a refunded shipped line is still on
+    // its way, a refunded unshipped one is cancelled
+    it('counts a refunded line by its status', async () => {
+      const result = await findAsAdmin([
+        makeTransactionItem({
+          id: 'item-1',
+          status: ItemStatus.SHIPPED,
+          refundedAt: new Date(),
+          refundAmount: 240,
+        }),
+        makeTransactionItem({
+          id: 'item-2',
+          status: ItemStatus.CANCELLED,
+          refundedAt: new Date(),
+          refundAmount: 240,
+        }),
+      ]);
+      expect(result.fulfillmentStatus).toBe(FulfillmentStatus.IN_TRANSIT);
+      expect(result.fulfillment).toEqual({
+        totalItems: 2,
+        shipped: 1,
+        delivered: 0,
+        cancelled: 1,
+      });
+    });
+
+    it('is CANCELLED when every item is cancelled, expired or returned', async () => {
       const result = await findAsAdmin([
         makeTransactionItem({ id: 'item-1', status: ItemStatus.CANCELLED }),
         makeTransactionItem({ id: 'item-2', status: ItemStatus.EXPIRED }),
+        makeTransactionItem({ id: 'item-3', status: ItemStatus.RETURNED }),
       ]);
       expect(result.fulfillmentStatus).toBe(FulfillmentStatus.CANCELLED);
+    });
+
+    // Postgres hands relation rows back in no set order, and an updated row
+    // moves, so the order page reshuffled after every action
+    it('lists the lines grouped by seller in a stable order', async () => {
+      const result = await findAsAdmin([
+        makeTransactionItem({ id: 'item-b', sellerId: 'seller-2' }),
+        makeTransactionItem({ id: 'item-c', sellerId: 'seller-1' }),
+        makeTransactionItem({ id: 'item-a', sellerId: 'seller-2' }),
+      ]);
+      expect(result.items.map((item) => item.id)).toEqual([
+        'item-c',
+        'item-a',
+        'item-b',
+      ]);
+    });
+
+    // A requested return is still with the buyer until the delivery run
+    // completes it; a returned line no longer counts
+    it('counts a requested return as delivered and a returned line as inactive', async () => {
+      const result = await findAsAdmin([
+        makeTransactionItem({
+          id: 'item-1',
+          status: ItemStatus.RETURN_REQUESTED,
+        }),
+        makeTransactionItem({ id: 'item-2', status: ItemStatus.RETURNED }),
+        makeTransactionItem({ id: 'item-3', status: ItemStatus.DELIVERED }),
+      ]);
+      expect(result.fulfillmentStatus).toBe(FulfillmentStatus.DELIVERED);
+      expect(result.fulfillment).toEqual({
+        totalItems: 3,
+        shipped: 0,
+        delivered: 2,
+        cancelled: 1,
+      });
     });
   });
 
@@ -1565,30 +2365,37 @@ describe('TransactionService', () => {
       expect(revenue).toBeDefined();
       expect(revenue).not.toContain("'pending'");
     });
+
+    // An order stays paid while one of its lines is refunded; that line's
+    // money went back, so it is not a sale
+    it('excludes refunded lines from every figure', async () => {
+      const { selected } = await runStats();
+      for (const column of selected) {
+        expect(column).toContain('item.refundedAt IS NULL');
+      }
+    });
   });
 
-  describe('autoDeliverShippedItems', () => {
-    it('marks long-shipped items delivered with a delivery timestamp', async () => {
-      transactionItemRepository.update?.mockResolvedValue(toUpdateResult(2));
+  describe('getBuyerStats', () => {
+    it('counts spending net of refunds on orders that are still paid', async () => {
+      const selected: string[] = [];
+      const qb: Record<'select' | 'where' | 'getRawOne', jest.Mock> = {
+        select: jest.fn(),
+        where: jest.fn().mockReturnThis(),
+        getRawOne: jest.fn().mockResolvedValue({ totalSpent: '60' }),
+      };
+      qb.select.mockImplementation((columns: string[]) => {
+        selected.push(...columns);
+        return qb;
+      });
+      transactionRepository.createQueryBuilder?.mockReturnValue(qb);
 
-      await service.autoDeliverShippedItems();
+      const stats = await service.getBuyerStats('buyer-1');
 
-      expect(transactionItemRepository.update).toHaveBeenCalledWith(
-        {
-          status: ItemStatus.SHIPPED,
-          shippedAt: LessThan(expect.any(Date) as unknown as Date),
-        },
-        {
-          status: ItemStatus.DELIVERED,
-          deliveredAt: expect.any(Date) as unknown as Date,
-        },
+      expect(selected.find((c) => c.includes('totalSpent'))).toContain(
+        'transaction.totalAmount - transaction.refundedAmount',
       );
-    });
-
-    it('never throws so the cron keeps running', async () => {
-      transactionItemRepository.update?.mockRejectedValue(new Error('db down'));
-
-      await expect(service.autoDeliverShippedItems()).resolves.not.toThrow();
+      expect(stats.totalSpent).toBe(60);
     });
   });
 
@@ -1694,6 +2501,787 @@ describe('TransactionService', () => {
 
       await expect(service.expirePendingTransactions()).resolves.not.toThrow();
       expect(queryRunner.commitTransaction).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('item refunds', () => {
+    const paidOrder = (overrides: Partial<Transaction> = {}) =>
+      makeTransaction({
+        id: 'txn-1',
+        totalAmount: 340,
+        paymentIntentId: 'pi_paid',
+        paymentStatus: PaymentStatus.PAID,
+        ...overrides,
+      });
+    const lineOf = (
+      transaction: Transaction,
+      overrides: Partial<TransactionItem> = {},
+    ) =>
+      makeTransactionItem({
+        id: 'item-1',
+        status: ItemStatus.PROCESSING,
+        totalPrice: 240,
+        transaction,
+        ...overrides,
+      });
+
+    // The item read, the row-locked order, the RETURNING row, and how many
+    // lines are still open once it is refunded
+    const arrange = (
+      item: TransactionItem,
+      openLinesLeft: number,
+      locked: Transaction = item.transaction,
+    ) => {
+      transactionItemRepository.findOne?.mockResolvedValue(item);
+      queryRunner.manager.findOne.mockResolvedValue(locked);
+      itemUpdateQuery.execute.mockResolvedValueOnce(returnedRows(item));
+      queryRunner.manager.count.mockResolvedValue(openLinesLeft);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      stripeService.createRefund.mockResolvedValue({
+        id: 're_item',
+        amount: 24000,
+        status: 'succeeded',
+      });
+      return jest.spyOn(service, 'findOne').mockResolvedValue(locked);
+    };
+
+    describe('cancelTransactionItem (buyer)', () => {
+      it('cancels the line, refunds its price, then restocks it', async () => {
+        const item = lineOf(paidOrder());
+        const findOne = arrange(item, 1);
+
+        await service.cancelTransactionItem('item-1', 'buyer-1', 'Too slow');
+
+        expect(itemUpdateQuery.set).toHaveBeenCalledWith({
+          status: ItemStatus.CANCELLED,
+          refundedAt: expect.any(Date) as unknown as Date,
+          refundAmount: 240,
+        });
+        expect(itemUpdateQuery.where).toHaveBeenCalledWith(
+          'status IN (:...statuses)',
+          { statuses: [ItemStatus.PROCESSING] },
+        );
+        expect(itemUpdateQuery.andWhere).toHaveBeenCalledWith(
+          'id IN (:...itemIds)',
+          { itemIds: ['item-1'] },
+        );
+        // Another line is still open: the order stays paid
+        expect(queryRunner.manager.update).toHaveBeenCalledWith(
+          Transaction,
+          { id: 'txn-1', paymentStatus: PaymentStatus.PAID },
+          { refundedAmount: 240 },
+        );
+        expect(stripeService.createRefund).toHaveBeenCalledWith({
+          paymentId: 'pi_paid',
+          amount: 24000,
+          reason: 'requested_by_customer',
+          metadata: {
+            transactionId: 'txn-1',
+            scope: 'item:item-1',
+            note: 'Too slow',
+          },
+          idempotencyKey: expect.stringMatching(
+            /^refund-txn-1-item:item-1-\d+$/,
+          ) as unknown as string,
+        });
+        expect(
+          queryRunner.commitTransaction.mock.invocationCallOrder[0],
+        ).toBeLessThan(stripeService.createRefund.mock.invocationCallOrder[0]);
+        expect(queryRunner.manager.increment).toHaveBeenCalledWith(
+          Product,
+          { id: 'product-1' },
+          'quantity',
+          2,
+        );
+        expect(
+          queryRunner.manager.increment.mock.invocationCallOrder[0],
+        ).toBeGreaterThan(
+          stripeService.createRefund.mock.invocationCallOrder[0],
+        );
+        // Buyer view of the updated order
+        expect(findOne).toHaveBeenCalledWith('txn-1', 'buyer-1');
+      });
+
+      it('closes the order as refunded when the last open line goes', async () => {
+        arrange(lineOf(paidOrder()), 0);
+
+        await service.cancelTransactionItem('item-1', 'buyer-1', 'Too slow');
+
+        expect(queryRunner.manager.count).toHaveBeenCalledWith(
+          TransactionItem,
+          {
+            where: {
+              transactionId: 'txn-1',
+              status: Not(
+                In([
+                  ItemStatus.CANCELLED,
+                  ItemStatus.EXPIRED,
+                  ItemStatus.RETURNED,
+                ]),
+              ),
+              refundedAt: IsNull(),
+            },
+          },
+        );
+        expect(queryRunner.manager.update).toHaveBeenCalledWith(
+          Transaction,
+          { id: 'txn-1', paymentStatus: PaymentStatus.PAID },
+          {
+            refundedAmount: 240,
+            paymentStatus: PaymentStatus.REFUNDED,
+            cancellationReason: 'Too slow',
+          },
+        );
+      });
+
+      it('never refunds more than the order still holds', async () => {
+        // A dashboard refund already returned 200 of the 340
+        const order = paidOrder({ refundedAmount: 200 });
+        arrange(lineOf(order), 1, order);
+
+        await service.cancelTransactionItem('item-1', 'buyer-1');
+
+        expect(stripeService.createRefund).toHaveBeenCalledWith(
+          expect.objectContaining({ amount: 14000 }),
+        );
+        expect(queryRunner.manager.update).toHaveBeenCalledWith(
+          Transaction,
+          { id: 'txn-1', paymentStatus: PaymentStatus.PAID },
+          { refundedAmount: 340 },
+        );
+      });
+
+      it('refuses when the line changed after it was read', async () => {
+        arrange(lineOf(paidOrder()), 1);
+        itemUpdateQuery.execute.mockReset().mockResolvedValue({ raw: [] });
+
+        await expect(
+          service.cancelTransactionItem('item-1', 'buyer-1'),
+        ).rejects.toThrow(
+          new BadRequestException(
+            'Item can no longer be refunded in its current state',
+          ),
+        );
+        expect(queryRunner.rollbackTransaction).toHaveBeenCalledTimes(1);
+        expect(stripeService.createRefund).not.toHaveBeenCalled();
+      });
+
+      it('refuses when the order was refunded since it was read', async () => {
+        const item = lineOf(paidOrder());
+        arrange(item, 1, paidOrder({ paymentStatus: PaymentStatus.REFUNDED }));
+
+        await expect(
+          service.cancelTransactionItem('item-1', 'buyer-1'),
+        ).rejects.toThrow(
+          new BadRequestException(
+            'Transaction is no longer refundable in its current state',
+          ),
+        );
+        expect(itemUpdateQuery.set).not.toHaveBeenCalled();
+      });
+
+      it('puts the line back when Stripe refuses the refund', async () => {
+        const order = paidOrder();
+        arrange(lineOf(order), 0);
+        queryRunner.manager.findOne
+          .mockReset()
+          .mockResolvedValueOnce(order)
+          .mockResolvedValue(
+            paidOrder({
+              paymentStatus: PaymentStatus.REFUNDED,
+              refundedAmount: 240,
+            }),
+          );
+        stripeService.createRefund.mockRejectedValue(stripeRejection());
+
+        await expect(
+          service.cancelTransactionItem('item-1', 'buyer-1', 'Too slow'),
+        ).rejects.toThrow(BadRequestException);
+
+        expect(queryRunner.manager.update).toHaveBeenCalledWith(
+          Transaction,
+          'txn-1',
+          {
+            refundedAmount: 0,
+            paymentStatus: PaymentStatus.PAID,
+            cancellationReason: expect.any(Function) as unknown as () => string,
+          },
+        );
+        expect(queryRunner.manager.update).toHaveBeenCalledWith(
+          TransactionItem,
+          { id: In(['item-1']), status: ItemStatus.CANCELLED },
+          {
+            status: ItemStatus.PROCESSING,
+            refundedAt: null,
+            refundAmount: null,
+          },
+        );
+        expect(queryRunner.manager.increment).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        [
+          'an unpaid order',
+          { paymentStatus: PaymentStatus.PENDING },
+          {},
+          'Unpaid orders are cancelled as a whole, not item by item',
+        ],
+        [
+          'a refunded order',
+          { paymentStatus: PaymentStatus.REFUNDED },
+          {},
+          'Cannot cancel items on a transaction that is refunded',
+        ],
+        [
+          'a shipped line',
+          {},
+          { status: ItemStatus.SHIPPED },
+          'Item cannot be cancelled: it has already been shipped',
+        ],
+        [
+          'a cancelled line',
+          {},
+          { status: ItemStatus.CANCELLED },
+          'Item cannot be cancelled while cancelled',
+        ],
+      ])(
+        'refuses %s',
+        async (_case, orderOverrides, itemOverrides, message) => {
+          transactionItemRepository.findOne?.mockResolvedValue(
+            lineOf(paidOrder(orderOverrides), itemOverrides),
+          );
+
+          await expect(
+            service.cancelTransactionItem('item-1', 'buyer-1'),
+          ).rejects.toThrow(new BadRequestException(message));
+          expect(queryRunner.startTransaction).not.toHaveBeenCalled();
+        },
+      );
+
+      it('lets only the buyer cancel', async () => {
+        transactionItemRepository.findOne?.mockResolvedValue(
+          lineOf(paidOrder()),
+        );
+
+        await expect(
+          service.cancelTransactionItem('item-1', 'seller-1'),
+        ).rejects.toThrow(ForbiddenException);
+      });
+
+      it('reports a missing item', async () => {
+        transactionItemRepository.findOne?.mockResolvedValue(null);
+
+        await expect(
+          service.cancelTransactionItem('nope', 'buyer-1'),
+        ).rejects.toThrow(NotFoundException);
+      });
+    });
+
+    describe('refundTransactionItem (admin)', () => {
+      it('records the refund on a shipped line without touching its status or stock', async () => {
+        const item = lineOf(paidOrder(), { status: ItemStatus.SHIPPED });
+        const findOne = arrange(item, 1);
+
+        await service.refundTransactionItem('item-1', 'admin-1', 'Damaged');
+
+        expect(itemUpdateQuery.set).toHaveBeenCalledWith({
+          refundedAt: expect.any(Date) as unknown as Date,
+          refundAmount: 240,
+        });
+        expect(itemUpdateQuery.where).toHaveBeenCalledWith(
+          'status IN (:...statuses)',
+          { statuses: [ItemStatus.SHIPPED, ItemStatus.DELIVERED] },
+        );
+        expect(stripeService.createRefund).toHaveBeenCalledWith(
+          expect.objectContaining({ amount: 24000 }),
+        );
+        expect(queryRunner.manager.increment).not.toHaveBeenCalled();
+        expect(findOne).toHaveBeenCalledWith(
+          'txn-1',
+          'admin-1',
+          UserRole.ADMIN,
+        );
+      });
+
+      it('cancels and restocks an unshipped line', async () => {
+        arrange(lineOf(paidOrder()), 1);
+
+        await service.refundTransactionItem('item-1', 'admin-1');
+
+        expect(itemUpdateQuery.set).toHaveBeenCalledWith(
+          expect.objectContaining({ status: ItemStatus.CANCELLED }),
+        );
+        expect(queryRunner.manager.increment).toHaveBeenCalledTimes(1);
+      });
+
+      it('completes a requested return now instead of at the next delivery run', async () => {
+        arrange(
+          lineOf(paidOrder(), { status: ItemStatus.RETURN_REQUESTED }),
+          1,
+        );
+
+        await service.refundTransactionItem('item-1', 'admin-1');
+
+        expect(itemUpdateQuery.set).toHaveBeenCalledWith(
+          expect.objectContaining({ status: ItemStatus.RETURNED }),
+        );
+        expect(itemUpdateQuery.where).toHaveBeenCalledWith(
+          'status IN (:...statuses)',
+          { statuses: [ItemStatus.RETURN_REQUESTED] },
+        );
+        expect(queryRunner.manager.increment).toHaveBeenCalledTimes(1);
+      });
+
+      it('un-refunds a shipped line when Stripe refuses', async () => {
+        const order = paidOrder();
+        arrange(lineOf(order, { status: ItemStatus.DELIVERED }), 1);
+        stripeService.createRefund.mockRejectedValue(stripeRejection());
+
+        await expect(
+          service.refundTransactionItem('item-1', 'admin-1'),
+        ).rejects.toThrow(BadRequestException);
+
+        expect(queryRunner.manager.update).toHaveBeenCalledWith(
+          TransactionItem,
+          { id: In(['item-1']) },
+          { refundedAt: null, refundAmount: null },
+        );
+        // The order was never closed, so it is not reopened
+        expect(queryRunner.manager.update).not.toHaveBeenCalledWith(
+          Transaction,
+          'txn-1',
+          expect.objectContaining({ paymentStatus: PaymentStatus.PAID }),
+        );
+      });
+
+      it.each([
+        [
+          'a line of an unpaid order',
+          { paymentStatus: PaymentStatus.PENDING },
+          {},
+          'Only items of paid transactions can be refunded',
+        ],
+        [
+          'a line already refunded',
+          {},
+          { status: ItemStatus.SHIPPED, refundedAt: new Date() },
+          'Item has already been refunded',
+        ],
+        [
+          'a cancelled line',
+          {},
+          { status: ItemStatus.CANCELLED },
+          'Item cannot be refunded while cancelled',
+        ],
+      ])(
+        'refuses %s',
+        async (_case, orderOverrides, itemOverrides, message) => {
+          transactionItemRepository.findOne?.mockResolvedValue(
+            lineOf(paidOrder(orderOverrides), itemOverrides),
+          );
+
+          await expect(
+            service.refundTransactionItem('item-1', 'admin-1'),
+          ).rejects.toThrow(new BadRequestException(message));
+        },
+      );
+    });
+
+    describe('requestReturn (buyer)', () => {
+      const daysAgo = (days: number) =>
+        new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+      const delivered = (
+        overrides: Partial<TransactionItem> = {},
+        orderOverrides: Partial<Transaction> = {},
+      ) =>
+        lineOf(paidOrder(orderOverrides), {
+          status: ItemStatus.DELIVERED,
+          deliveredAt: daysAgo(2),
+          ...overrides,
+        });
+
+      it('marks a delivered line as return requested, with the reason', async () => {
+        const item = delivered();
+        transactionItemRepository.findOne?.mockResolvedValue(item);
+        transactionItemRepository.update?.mockResolvedValue(toUpdateResult(1));
+        const findOne = jest
+          .spyOn(service, 'findOne')
+          .mockResolvedValue(item.transaction);
+
+        await service.requestReturn('item-1', 'buyer-1', ' Not as described ');
+
+        // Guarded on the state that was checked
+        expect(transactionItemRepository.update).toHaveBeenCalledWith(
+          {
+            id: 'item-1',
+            status: ItemStatus.DELIVERED,
+            refundedAt: IsNull(),
+            paidOutAt: IsNull(),
+          },
+          {
+            status: ItemStatus.RETURN_REQUESTED,
+            returnRequestedAt: expect.any(Date) as unknown as Date,
+            returnReason: 'Not as described',
+          },
+        );
+        // Nothing moves until the delivery run
+        expect(stripeService.createRefund).not.toHaveBeenCalled();
+        expect(findOne).toHaveBeenCalledWith('txn-1', 'buyer-1');
+      });
+
+      it('refuses anyone but the buyer', async () => {
+        transactionItemRepository.findOne?.mockResolvedValue(delivered());
+
+        await expect(
+          service.requestReturn('item-1', 'someone-else', 'Broken'),
+        ).rejects.toThrow(ForbiddenException);
+      });
+
+      it.each([
+        [
+          'a line not delivered yet',
+          { status: ItemStatus.SHIPPED },
+          {},
+          'Item cannot be returned while shipped',
+        ],
+        [
+          'a second request',
+          { status: ItemStatus.RETURN_REQUESTED },
+          {},
+          'A return has already been requested for this item',
+        ],
+        [
+          'a refunded line',
+          { refundedAt: new Date() },
+          {},
+          'Item has already been refunded',
+        ],
+        [
+          'a disputed order',
+          {},
+          { paymentMetadata: JSON.stringify({ dispute: { id: 'dp_1' } }) },
+          'Returns are on hold: the payment for this order is disputed',
+        ],
+        [
+          'a line delivered more than 7 days ago',
+          { deliveredAt: daysAgo(8) },
+          {},
+          'Items can only be returned within 7 days of delivery',
+        ],
+        // Payouts wait for the window, so a paid-out line is past it
+        [
+          'a line already paid out to the seller',
+          { paidOutAt: new Date() },
+          {},
+          'Items can only be returned within 7 days of delivery',
+        ],
+      ])(
+        'refuses %s',
+        async (_case, itemOverrides, orderOverrides, message) => {
+          transactionItemRepository.findOne?.mockResolvedValue(
+            delivered(itemOverrides, orderOverrides),
+          );
+
+          await expect(
+            service.requestReturn('item-1', 'buyer-1', 'Broken'),
+          ).rejects.toThrow(new BadRequestException(message));
+          expect(transactionItemRepository.update).not.toHaveBeenCalled();
+        },
+      );
+
+      it('refuses when the line changed after it was read', async () => {
+        transactionItemRepository.findOne?.mockResolvedValue(delivered());
+        transactionItemRepository.update?.mockResolvedValue(toUpdateResult(0));
+
+        await expect(
+          service.requestReturn('item-1', 'buyer-1', 'Broken'),
+        ).rejects.toThrow(
+          new BadRequestException(
+            'Item can no longer be returned in its current state',
+          ),
+        );
+      });
+    });
+
+    describe('completeReturn (delivery run)', () => {
+      const requested = (overrides: Partial<TransactionItem> = {}) =>
+        lineOf(paidOrder(), {
+          status: ItemStatus.RETURN_REQUESTED,
+          returnReason: 'Not as described',
+          ...overrides,
+        });
+
+      it('refunds the line, marks it returned, then restocks it', async () => {
+        const item = requested();
+        arrange(item, 1);
+
+        await service.completeReturn(item);
+
+        expect(itemUpdateQuery.set).toHaveBeenCalledWith({
+          status: ItemStatus.RETURNED,
+          refundedAt: expect.any(Date) as unknown as Date,
+          refundAmount: 240,
+        });
+        expect(itemUpdateQuery.where).toHaveBeenCalledWith(
+          'status IN (:...statuses)',
+          { statuses: [ItemStatus.RETURN_REQUESTED] },
+        );
+        expect(stripeService.createRefund).toHaveBeenCalledWith(
+          expect.objectContaining({
+            amount: 24000,
+            metadata: expect.objectContaining({
+              scope: 'item:item-1',
+              note: 'Returned by the buyer',
+            }) as unknown as Record<string, string>,
+          }),
+        );
+        expect(queryRunner.manager.increment).toHaveBeenCalledTimes(1);
+      });
+
+      it('closes the order as refunded when it was the last open line', async () => {
+        const item = requested();
+        arrange(item, 0);
+
+        await service.completeReturn(item);
+
+        expect(queryRunner.manager.update).toHaveBeenCalledWith(
+          Transaction,
+          { id: 'txn-1', paymentStatus: PaymentStatus.PAID },
+          expect.objectContaining({ paymentStatus: PaymentStatus.REFUNDED }),
+        );
+      });
+
+      it('puts the request back when Stripe refuses, without restocking', async () => {
+        const item = requested();
+        arrange(item, 1);
+        stripeService.createRefund.mockRejectedValue(stripeRejection());
+
+        await expect(service.completeReturn(item)).rejects.toThrow(
+          BadRequestException,
+        );
+
+        expect(queryRunner.manager.update).toHaveBeenCalledWith(
+          TransactionItem,
+          { id: In(['item-1']), status: ItemStatus.RETURNED },
+          {
+            status: ItemStatus.RETURN_REQUESTED,
+            refundedAt: null,
+            refundAmount: null,
+          },
+        );
+        expect(queryRunner.manager.increment).not.toHaveBeenCalled();
+      });
+
+      // The whole-order refund (or one made in Stripe) already paid it back
+      it('only marks returned and restocks a line already refunded', async () => {
+        const item = requested({ refundedAt: new Date(), refundAmount: 240 });
+        transactionItemRepository.update?.mockResolvedValue(toUpdateResult(1));
+
+        await service.completeReturn(item);
+
+        expect(transactionItemRepository.update).toHaveBeenCalledWith(
+          { id: 'item-1', status: ItemStatus.RETURN_REQUESTED },
+          { status: ItemStatus.RETURNED },
+        );
+        expect(stripeService.createRefund).not.toHaveBeenCalled();
+        expect(queryRunner.manager.increment).toHaveBeenCalledTimes(1);
+      });
+    });
+  });
+
+  describe('reconcileChargeRefund (charge.refunded)', () => {
+    const charge = (amountRefunded: number, fullyRefunded: boolean) => ({
+      chargeId: 'ch_1',
+      paymentIntentId: 'pi_paid',
+      amountRefunded,
+      fullyRefunded,
+    });
+    const order = (overrides: Partial<Transaction> = {}) =>
+      makeTransaction({
+        id: 'txn-1',
+        totalAmount: 340,
+        paymentIntentId: 'pi_paid',
+        paymentStatus: PaymentStatus.PAID,
+        ...overrides,
+      });
+
+    beforeEach(() => {
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+    });
+
+    it('closes the order like an admin refund on a full dashboard refund', async () => {
+      const unshipped = makeTransactionItem({ status: ItemStatus.PROCESSING });
+      transactionRepository.findOne?.mockResolvedValue(order());
+      queryRunner.manager.findOne.mockResolvedValue(order());
+      itemUpdateQuery.execute
+        .mockResolvedValueOnce(returnedRows(unshipped))
+        .mockResolvedValueOnce({ raw: [] });
+
+      await service.reconcileChargeRefund(charge(34000, true));
+
+      expect(transactionRepository.findOne).toHaveBeenCalledWith({
+        where: { paymentIntentId: 'pi_paid' },
+      });
+      expect(queryRunner.manager.update).toHaveBeenCalledWith(
+        Transaction,
+        { id: 'txn-1', paymentStatus: PaymentStatus.PAID },
+        {
+          paymentStatus: PaymentStatus.REFUNDED,
+          refundedAmount: 340,
+          cancellationReason: 'Refunded in Stripe',
+        },
+      );
+      expect(itemUpdateQuery.set).toHaveBeenCalledWith(
+        expect.objectContaining({ status: ItemStatus.CANCELLED }),
+      );
+      // The money is already back: restocked in the same transaction
+      expect(queryRunner.manager.increment).toHaveBeenCalledWith(
+        Product,
+        { id: 'product-1' },
+        'quantity',
+        2,
+      );
+      expect(queryRunner.commitTransaction).toHaveBeenCalledTimes(1);
+      expect(stripeService.createRefund).not.toHaveBeenCalled();
+    });
+
+    it('records a partial dashboard refund without touching the items', async () => {
+      transactionRepository.findOne?.mockResolvedValue(order());
+      queryRunner.manager.findOne.mockResolvedValue(
+        order({ refundedAmount: 50 }),
+      );
+
+      await service.reconcileChargeRefund(charge(15000, false));
+
+      expect(queryRunner.manager.update).toHaveBeenCalledWith(
+        Transaction,
+        'txn-1',
+        { refundedAmount: 150 },
+      );
+      expect(itemUpdateQuery.set).not.toHaveBeenCalled();
+
+      const metadataCall = (
+        queryRunner.manager.update.mock.calls as [
+          unknown,
+          unknown,
+          { paymentMetadata?: string },
+        ][]
+      ).find((call) => call[2].paymentMetadata);
+      const metadata = JSON.parse(
+        metadataCall?.[2].paymentMetadata ?? '{}',
+      ) as {
+        externalRefunds?: {
+          amountRefunded: number;
+          previouslyRecorded: number;
+        }[];
+      };
+      expect(metadata.externalRefunds).toEqual([
+        expect.objectContaining({
+          amountRefunded: 15000,
+          previouslyRecorded: 5000,
+        }),
+      ]);
+    });
+
+    // The app commits refundedAmount before calling Stripe, so the event for
+    // its own refund finds the money already counted
+    it("is a no-op for the app's own refunds", async () => {
+      transactionRepository.findOne?.mockResolvedValue(order());
+      queryRunner.manager.findOne.mockResolvedValue(
+        order({ refundedAmount: 240 }),
+      );
+
+      await service.reconcileChargeRefund(charge(24000, false));
+
+      expect(queryRunner.manager.update).not.toHaveBeenCalled();
+    });
+
+    it('is a no-op on an order the app already refunded in full', async () => {
+      transactionRepository.findOne?.mockResolvedValue(order());
+      queryRunner.manager.findOne.mockResolvedValue(
+        order({ paymentStatus: PaymentStatus.REFUNDED, refundedAmount: 340 }),
+      );
+
+      await service.reconcileChargeRefund(charge(34000, true));
+
+      expect(queryRunner.manager.update).not.toHaveBeenCalled();
+    });
+
+    it('ignores refunds of payments that never belonged to an order', async () => {
+      transactionRepository.findOne?.mockResolvedValue(null);
+
+      await expect(
+        service.reconcileChargeRefund(charge(100, true)),
+      ).resolves.toBeUndefined();
+      expect(queryRunner.startTransaction).not.toHaveBeenCalled();
+    });
+
+    it('leaves an expired order to the orphaned-payment refund', async () => {
+      transactionRepository.findOne?.mockResolvedValue(order());
+      queryRunner.manager.findOne.mockResolvedValue(
+        order({ paymentStatus: PaymentStatus.EXPIRED }),
+      );
+
+      await service.reconcileChargeRefund(charge(34000, true));
+
+      expect(queryRunner.manager.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('recordDispute (charge.dispute.created)', () => {
+    const dispute = {
+      disputeId: 'dp_1',
+      chargeId: 'ch_1',
+      paymentIntentId: 'pi_paid',
+      amount: 34000,
+      reason: 'fraudulent',
+      status: 'needs_response',
+      created: 1790000000,
+    };
+
+    it("records the dispute on the order's payment metadata", async () => {
+      const paidTx = makeTransaction({
+        id: 'txn-1',
+        paymentStatus: PaymentStatus.PAID,
+        paymentMetadata: JSON.stringify({ chargeId: 'ch_1' }),
+      });
+      transactionRepository.findOne?.mockResolvedValue(paidTx);
+      queryRunner.manager.findOne.mockResolvedValue(paidTx);
+      queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      const errorLog = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+
+      await service.recordDispute(dispute);
+
+      const [, id, patch] = queryRunner.manager.update.mock.calls[0] as [
+        unknown,
+        string,
+        { paymentMetadata: string },
+      ];
+      expect(id).toBe('txn-1');
+      expect(JSON.parse(patch.paymentMetadata)).toEqual({
+        chargeId: 'ch_1',
+        dispute: {
+          id: 'dp_1',
+          chargeId: 'ch_1',
+          amount: 34000,
+          reason: 'fraudulent',
+          status: 'needs_response',
+          openedAt: new Date(1790000000 * 1000).toISOString(),
+        },
+      });
+      expect(errorLog).toHaveBeenCalledWith(
+        expect.stringContaining('Payment dispute dp_1'),
+      );
+      errorLog.mockRestore();
+    });
+
+    it('only logs a dispute that matches no order', async () => {
+      transactionRepository.findOne?.mockResolvedValue(null);
+
+      await expect(service.recordDispute(dispute)).resolves.toBeUndefined();
+      expect(queryRunner.startTransaction).not.toHaveBeenCalled();
     });
   });
 
@@ -1808,16 +3396,24 @@ describe('TransactionService', () => {
       });
     });
 
+    const lastCall = (mock: jest.Mock) =>
+      mock.mock.invocationCallOrder[mock.mock.invocationCallOrder.length - 1];
+
+    // The stock of a refunded line comes back in its own transaction once
+    // the refund went through
     it('reopens a sold-out listing before a paid cancellation restores its stock', async () => {
+      const item = makeTransactionItem({ status: ItemStatus.PROCESSING });
       const paidTx = makeTransaction({
         id: 'txn-1',
         paymentIntentId: 'pi_paid_123',
         paymentStatus: PaymentStatus.PAID,
-        items: [makeTransactionItem({ status: ItemStatus.PAID })],
+        items: [item],
       });
       jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+      queryRunner.manager.findOne.mockResolvedValue(paidTx);
       stripeService.createRefund.mockResolvedValue({ id: 're_1' });
       queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute.mockResolvedValueOnce(returnedRows(item));
 
       await service.cancelTransaction('txn-1', 'buyer-1');
 
@@ -1828,49 +3424,56 @@ describe('TransactionService', () => {
       expect(
         queryRunner.manager.update.mock.invocationCallOrder[reopenedAt],
       ).toBeLessThan(firstCall(queryRunner.manager.increment));
-      expect(firstCall(queryRunner.manager.createQueryBuilder)).toBeLessThan(
-        committedAt(),
+      expect(
+        queryRunner.manager.update.mock.invocationCallOrder[reopenedAt],
+      ).toBeGreaterThan(firstCall(stripeService.createRefund));
+      expect(firstCall(saleStatusQuery.execute)).toBeLessThan(
+        lastCall(queryRunner.commitTransaction),
       );
     });
 
     // A pending order only held the listing; a SOLD one was the seller's call
     it('does not reopen listings when an unpaid order is cancelled', async () => {
+      const item = makeTransactionItem();
       const pendingTx = makeTransaction({
         id: 'txn-1',
         paymentStatus: PaymentStatus.PENDING,
-        items: [makeTransactionItem()],
+        items: [item],
       });
       jest.spyOn(service, 'findOne').mockResolvedValue(pendingTx);
       queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute.mockResolvedValueOnce(returnedRows(item));
 
       await service.cancelTransaction('txn-1', 'buyer-1');
 
       expect(queryRunner.manager.update).not.toHaveBeenCalledWith(
         ...reopenCall,
       );
-      // Its RESERVED listing still goes back to ACTIVE via the sync
-      expect(firstCall(queryRunner.manager.createQueryBuilder)).toBeLessThan(
-        committedAt(),
-      );
+      // Its RESERVED listing still goes back to ACTIVE via the sync, inside
+      // the cancelling transaction
+      expect(firstCall(saleStatusQuery.execute)).toBeLessThan(committedAt());
     });
 
     it('reopens only the listings of unshipped items on an admin refund', async () => {
+      const unshipped = makeTransactionItem({ status: ItemStatus.PROCESSING });
+      const shipped = makeTransactionItem({
+        id: 'item-2',
+        productId: 'product-2',
+        status: ItemStatus.SHIPPED,
+      });
       const paidTx = makeTransaction({
         id: 'txn-1',
         paymentIntentId: 'pi_done_123',
         paymentStatus: PaymentStatus.PAID,
-        items: [
-          makeTransactionItem({ status: ItemStatus.PAID }),
-          makeTransactionItem({
-            id: 'item-2',
-            productId: 'product-2',
-            status: ItemStatus.SHIPPED,
-          }),
-        ],
+        items: [unshipped, shipped],
       });
       jest.spyOn(service, 'findOne').mockResolvedValue(paidTx);
+      queryRunner.manager.findOne.mockResolvedValue(paidTx);
       stripeService.createRefund.mockResolvedValue({ id: 're_admin_1' });
       queryRunner.manager.update.mockResolvedValue(toUpdateResult(1));
+      itemUpdateQuery.execute
+        .mockResolvedValueOnce(returnedRows(unshipped))
+        .mockResolvedValueOnce(returnedRows(shipped));
 
       await service.updateTransaction('txn-1', {
         paymentStatus: PaymentStatus.REFUNDED,

@@ -47,6 +47,15 @@ export class StripeWebhookController {
       case 'payment_intent.payment_failed':
         await this.handlePaymentFailed(event.data.object);
         break;
+      case 'payment_intent.canceled':
+        this.handlePaymentCanceled(event.data.object);
+        break;
+      case 'charge.refunded':
+        await this.handleChargeRefunded(event.data.object);
+        break;
+      case 'charge.dispute.created':
+        await this.handleDisputeCreated(event.data.object);
+        break;
       default:
         this.logger.log(`Unhandled event type: ${event.type}`);
     }
@@ -93,6 +102,66 @@ export class StripeWebhookController {
       transactionId,
       paymentIntent.id,
     );
+  }
+
+  // Refunds made in the Stripe dashboard reach the order only through here
+  private async handleChargeRefunded(charge: Stripe.Charge) {
+    const paymentIntentId = StripeWebhookController.idOf(charge.payment_intent);
+    if (!paymentIntentId) {
+      this.logger.warn(
+        `charge.refunded ${charge.id} is not tied to a payment intent`,
+      );
+      return;
+    }
+
+    await this.transactionService.reconcileChargeRefund({
+      chargeId: charge.id,
+      paymentIntentId,
+      amountRefunded: charge.amount_refunded,
+      fullyRefunded: charge.refunded,
+    });
+  }
+
+  private async handleDisputeCreated(dispute: Stripe.Dispute) {
+    const paymentIntentId = StripeWebhookController.idOf(
+      dispute.payment_intent,
+    );
+    if (!paymentIntentId) {
+      this.logger.error(
+        `Payment dispute ${dispute.id} on charge ${StripeWebhookController.idOf(dispute.charge)} is not tied to a payment intent; review it in Stripe`,
+      );
+      return;
+    }
+
+    await this.transactionService.recordDispute({
+      disputeId: dispute.id,
+      chargeId: StripeWebhookController.idOf(dispute.charge) ?? '',
+      paymentIntentId,
+      amount: dispute.amount,
+      reason: dispute.reason,
+      status: dispute.status,
+      created: dispute.created,
+    });
+  }
+
+  // Our own cancellations (expiry, buyer cancel, a replaced intent) land
+  // here too; nothing to change, the order already moved on
+  private handlePaymentCanceled(paymentIntent: Stripe.PaymentIntent) {
+    this.logger.log(
+      `Payment intent ${paymentIntent.id} was canceled` +
+        (paymentIntent.metadata.transactionId
+          ? ` (transaction ${paymentIntent.metadata.transactionId})`
+          : '') +
+        (paymentIntent.cancellation_reason
+          ? `: ${paymentIntent.cancellation_reason}`
+          : ''),
+    );
+  }
+
+  // Webhook payloads carry ids, but the types allow expanded objects
+  private static idOf(ref: string | { id: string } | null): string | null {
+    if (!ref) return null;
+    return typeof ref === 'string' ? ref : ref.id;
   }
 
   // eslint-disable-next-line @typescript-eslint/require-await

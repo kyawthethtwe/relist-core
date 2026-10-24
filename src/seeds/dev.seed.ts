@@ -422,6 +422,9 @@ async function seedUsersAndGetMap(
       user.provider = AuthProvider.EMAIL;
       user.password = passwordHash;
     }
+    // Seeded addresses can't receive mail, and these are the demo-login
+    // accounts, so they start verified instead of showing the reminder
+    user.emailVerifiedAt ??= new Date();
 
     const saved = await userRepository.save(user);
     usersByEmail.set(saved.email, saved);

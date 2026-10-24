@@ -19,12 +19,38 @@ import {
 } from './entities/product.entity';
 import { UserFavorite } from './entities/user-favorite.entity';
 import { TransactionItem } from '../transaction/entities/transaction-item.entity';
+import { UserRole } from '../users/entities/user/user.entity';
 import { ProductsService } from './products.service';
 import { ProductCacheService } from './services/product-cache.service';
 
 type MockedRepository<T extends object> = Partial<
   Record<keyof Repository<T>, jest.Mock>
 >;
+
+// The favourite writes run in productRepository.manager.transaction; the
+// callback gets this manager, whose query builder answers execute() with
+// whatever each test queues
+const createEntityManagerMock = () => {
+  const qb = {
+    insert: jest.fn().mockReturnThis(),
+    into: jest.fn().mockReturnThis(),
+    values: jest.fn().mockReturnThis(),
+    orIgnore: jest.fn().mockReturnThis(),
+    update: jest.fn().mockReturnThis(),
+    set: jest.fn().mockReturnThis(),
+    delete: jest.fn().mockReturnThis(),
+    from: jest.fn().mockReturnThis(),
+    where: jest.fn().mockReturnThis(),
+    returning: jest.fn().mockReturnThis(),
+    execute: jest.fn(),
+  };
+  const manager = {
+    createQueryBuilder: jest.fn(() => qb),
+    delete: jest.fn(),
+    findOne: jest.fn(),
+  };
+  return { qb, manager };
+};
 
 const makeProduct = (overrides: Partial<Product> = {}): Product =>
   ({
@@ -118,7 +144,10 @@ const createQueryBuilderMock = (
 
 describe('ProductsService', () => {
   let service: ProductsService;
-  let productRepository: MockedRepository<Product>;
+  let productRepository: Omit<MockedRepository<Product>, 'manager'> & {
+    manager: { transaction: jest.Mock };
+  };
+  let entityManager: ReturnType<typeof createEntityManagerMock>;
   let userFavoriteRepository: MockedRepository<UserFavorite>;
   let transactionItemRepository: MockedRepository<TransactionItem>;
   let cacheService: {
@@ -141,6 +170,7 @@ describe('ProductsService', () => {
   let categoryService: { findOne: jest.Mock };
 
   beforeEach(async () => {
+    entityManager = createEntityManagerMock();
     productRepository = {
       create: jest.fn(),
       save: jest.fn(),
@@ -151,6 +181,12 @@ describe('ProductsService', () => {
       decrement: jest.fn(),
       delete: jest.fn(),
       createQueryBuilder: jest.fn(),
+      manager: {
+        transaction: jest.fn(
+          (work: (manager: typeof entityManager.manager) => unknown) =>
+            work(entityManager.manager),
+        ),
+      },
     };
 
     userFavoriteRepository = {
@@ -160,6 +196,7 @@ describe('ProductsService', () => {
       save: jest.fn(),
       count: jest.fn(),
       find: jest.fn(),
+      exists: jest.fn().mockResolvedValue(false),
     };
 
     transactionItemRepository = {
@@ -378,18 +415,9 @@ describe('ProductsService', () => {
   });
 
   describe('findOne', () => {
-    it('returns cached product when incrementView is false and cache exists', async () => {
-      const cached = makeProduct({ id: 'product-1' });
-      cacheService.getCachedProduct.mockResolvedValue(cached);
+    const viewer = { id: 'buyer-1', role: UserRole.USER };
 
-      const result = await service.findOne('product-1', false);
-
-      expect(cacheService.getCachedProduct).toHaveBeenCalledWith('product-1');
-      expect(productRepository.findOne).not.toHaveBeenCalled();
-      expect(result).toEqual(cached);
-    });
-
-    it('fetches product, images, increments view count, and invalidates cache', async () => {
+    it('counts a view without flushing any cache', async () => {
       const product = makeProduct({ id: 'product-1', viewCount: 5 });
       productRepository.findOne?.mockResolvedValue(product);
       imageService.findByEntity.mockResolvedValue([
@@ -397,7 +425,7 @@ describe('ProductsService', () => {
       ]);
       productRepository.increment?.mockResolvedValue({ affected: 1 });
 
-      const result = await service.findOne(product.id, true);
+      const result = await service.findOne(product.id);
 
       expect(productRepository.findOne).toHaveBeenCalledWith({
         where: { id: product.id },
@@ -408,11 +436,10 @@ describe('ProductsService', () => {
         'viewCount',
         1,
       );
-      expect(cacheService.invalidateProductCache).toHaveBeenCalledWith(
-        product.id,
-        product.sellerId,
-        product.categoryId,
-      );
+      // Every page view used to wipe the featured, search, seller and
+      // category caches
+      expect(cacheService.invalidateProductCache).not.toHaveBeenCalled();
+      expect(cacheService.cacheProduct).not.toHaveBeenCalled();
       expect(result).toEqual(
         expect.objectContaining({
           id: product.id,
@@ -421,17 +448,92 @@ describe('ProductsService', () => {
       );
     });
 
-    it('fetches product and caches it when incrementView is false', async () => {
-      const product = makeProduct({ id: 'product-1' });
-      cacheService.getCachedProduct.mockResolvedValue(null);
+    it("does not count the seller's own view", async () => {
+      const product = makeProduct({ id: 'product-1', viewCount: 5 });
       productRepository.findOne?.mockResolvedValue(product);
       imageService.findByEntity.mockResolvedValue([]);
 
-      const result = await service.findOne(product.id, false);
+      const result = await service.findOne(product.id, {
+        id: product.sellerId,
+        role: UserRole.USER,
+      });
 
-      expect(cacheService.cacheProduct).toHaveBeenCalledWith(product);
       expect(productRepository.increment).not.toHaveBeenCalled();
-      expect(result).toEqual(expect.objectContaining({ id: product.id }));
+      expect(result.viewCount).toBe(5);
+    });
+
+    it('says whether a signed-in viewer has favourited the listing', async () => {
+      productRepository.findOne?.mockResolvedValue(makeProduct());
+      imageService.findByEntity.mockResolvedValue([]);
+      userFavoriteRepository.exists?.mockResolvedValue(true);
+
+      const result = await service.findOne('product-1', viewer);
+
+      expect(userFavoriteRepository.exists).toHaveBeenCalledWith({
+        where: { userId: viewer.id, productId: 'product-1' },
+      });
+      expect(result.isFavorited).toBe(true);
+    });
+
+    it('leaves isFavorited out for anonymous requests', async () => {
+      productRepository.findOne?.mockResolvedValue(makeProduct());
+      imageService.findByEntity.mockResolvedValue([]);
+
+      const result = await service.findOne('product-1');
+
+      expect(userFavoriteRepository.exists).not.toHaveBeenCalled();
+      expect(result).not.toHaveProperty('isFavorited');
+    });
+
+    it.each([ProductStatus.SOLD, ProductStatus.RESERVED])(
+      'shows a %s listing to anyone',
+      async (status) => {
+        productRepository.findOne?.mockResolvedValue(makeProduct({ status }));
+        imageService.findByEntity.mockResolvedValue([]);
+
+        await expect(service.findOne('product-1')).resolves.toEqual(
+          expect.objectContaining({ status }),
+        );
+      },
+    );
+
+    it.each([ProductStatus.HIDDEN])(
+      'returns 404 for a %s listing to anyone but its seller or an admin',
+      async (status) => {
+        productRepository.findOne?.mockResolvedValue(makeProduct({ status }));
+
+        await expect(service.findOne('product-1')).rejects.toThrow(
+          new NotFoundException('Product with ID product-1 not found'),
+        );
+        await expect(service.findOne('product-1', viewer)).rejects.toThrow(
+          NotFoundException,
+        );
+        expect(productRepository.increment).not.toHaveBeenCalled();
+      },
+    );
+
+    it('lets the seller open their own hidden listing', async () => {
+      productRepository.findOne?.mockResolvedValue(
+        makeProduct({ status: ProductStatus.HIDDEN, sellerId: 'seller-1' }),
+      );
+      imageService.findByEntity.mockResolvedValue([]);
+
+      await expect(
+        service.findOne('product-1', { id: 'seller-1', role: UserRole.USER }),
+      ).resolves.toEqual(
+        expect.objectContaining({ status: ProductStatus.HIDDEN }),
+      );
+    });
+
+    it('lets an admin open a hidden listing', async () => {
+      productRepository.findOne?.mockResolvedValue(
+        makeProduct({ status: ProductStatus.HIDDEN }),
+      );
+      imageService.findByEntity.mockResolvedValue([]);
+
+      await expect(
+        service.findOne('product-1', { id: 'admin-1', role: UserRole.ADMIN }),
+      ).resolves.toEqual(expect.objectContaining({ id: 'product-1' }));
     });
 
     it('throws when product does not exist', async () => {
@@ -443,10 +545,98 @@ describe('ProductsService', () => {
     });
   });
 
+  describe('findById', () => {
+    it('returns the cached product when there is one', async () => {
+      const cached = makeProduct({ id: 'product-1' });
+      cacheService.getCachedProduct.mockResolvedValue(cached);
+
+      const result = await service.findById('product-1');
+
+      expect(cacheService.getCachedProduct).toHaveBeenCalledWith('product-1');
+      expect(productRepository.findOne).not.toHaveBeenCalled();
+      expect(result).toEqual(cached);
+    });
+
+    it('fetches and caches the product on a miss, without counting a view', async () => {
+      const product = makeProduct({
+        id: 'product-1',
+        status: ProductStatus.HIDDEN,
+      });
+      cacheService.getCachedProduct.mockResolvedValue(null);
+      productRepository.findOne?.mockResolvedValue(product);
+      imageService.findByEntity.mockResolvedValue([]);
+
+      const result = await service.findById(product.id);
+
+      expect(cacheService.cacheProduct).toHaveBeenCalledWith(product);
+      expect(productRepository.increment).not.toHaveBeenCalled();
+      // Callers do their own ownership check, so hidden listings load too
+      expect(result).toEqual(expect.objectContaining({ id: product.id }));
+    });
+
+    it('throws when product does not exist', async () => {
+      cacheService.getCachedProduct.mockResolvedValue(null);
+      productRepository.findOne?.mockResolvedValue(null);
+
+      await expect(service.findById('missing')).rejects.toThrow(
+        new NotFoundException('Product with ID missing not found'),
+      );
+    });
+  });
+
+  // The seller's edit page: authenticated, so an expired token is refreshed
+  // instead of a hidden listing reading as 404
+  describe('findOwn', () => {
+    const hidden = () =>
+      makeProduct({
+        id: 'product-1',
+        sellerId: 'seller-1',
+        status: ProductStatus.HIDDEN,
+      });
+
+    it("returns the seller's own hidden listing, without counting a view", async () => {
+      productRepository.findOne?.mockResolvedValue(hidden());
+      imageService.findByEntity.mockResolvedValue([makeImage()]);
+
+      const result = await service.findOwn('product-1', {
+        id: 'seller-1',
+        role: UserRole.USER,
+      });
+
+      expect(result).toEqual(
+        expect.objectContaining({
+          id: 'product-1',
+          status: ProductStatus.HIDDEN,
+          images: [expect.objectContaining({ id: 'img-1' })],
+        }),
+      );
+      expect(productRepository.increment).not.toHaveBeenCalled();
+      // Read fresh, not from the product cache
+      expect(cacheService.getCachedProduct).not.toHaveBeenCalled();
+    });
+
+    it("answers 404 for someone else's listing", async () => {
+      productRepository.findOne?.mockResolvedValue(hidden());
+
+      await expect(
+        service.findOwn('product-1', { id: 'other-user', role: UserRole.USER }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('lets an admin load any listing', async () => {
+      productRepository.findOne?.mockResolvedValue(hidden());
+      imageService.findByEntity.mockResolvedValue([]);
+
+      await expect(
+        service.findOwn('product-1', { id: 'admin-1', role: UserRole.ADMIN }),
+      ).resolves.toEqual(expect.objectContaining({ id: 'product-1' }));
+    });
+  });
+
   describe('update', () => {
     it('blocks non-owner update', async () => {
       jest
-        .spyOn(service, 'findOne')
+        .spyOn(service, 'findById')
         .mockResolvedValue(
           makeProduct({ id: 'product-1', sellerId: 'seller-1' }),
         );
@@ -460,7 +650,7 @@ describe('ProductsService', () => {
 
     it('blocks disallowed non-admin status transitions', async () => {
       jest
-        .spyOn(service, 'findOne')
+        .spyOn(service, 'findById')
         .mockResolvedValue(makeProduct({ sellerId: 'seller-1' }));
 
       await expect(
@@ -478,7 +668,7 @@ describe('ProductsService', () => {
     it('throws when replacing images fails', async () => {
       const files = [{ originalname: 'img.jpg' }] as Express.Multer.File[];
       jest
-        .spyOn(service, 'findOne')
+        .spyOn(service, 'findById')
         .mockResolvedValue(
           makeProduct({ id: 'product-1', sellerId: 'seller-1' }),
         );
@@ -508,7 +698,7 @@ describe('ProductsService', () => {
       });
       const updated = makeProduct({ ...existing, title: 'Updated' });
       jest
-        .spyOn(service, 'findOne')
+        .spyOn(service, 'findById')
         .mockResolvedValueOnce(existing)
         .mockResolvedValueOnce(updated);
       productRepository.update?.mockResolvedValue({ affected: 1 });
@@ -537,7 +727,7 @@ describe('ProductsService', () => {
 
       beforeEach(() => {
         jest
-          .spyOn(service, 'findOne')
+          .spyOn(service, 'findById')
           .mockResolvedValue(
             makeProduct({ id: 'product-1', sellerId: 'seller-1' }),
           );
@@ -678,7 +868,7 @@ describe('ProductsService', () => {
   describe('remove', () => {
     it('blocks non-owner delete', async () => {
       jest
-        .spyOn(service, 'findOne')
+        .spyOn(service, 'findById')
         .mockResolvedValue(
           makeProduct({ id: 'product-1', sellerId: 'seller-1' }),
         );
@@ -694,7 +884,7 @@ describe('ProductsService', () => {
         sellerId: 'seller-1',
         categoryId: 'category-1',
       });
-      jest.spyOn(service, 'findOne').mockResolvedValue(product);
+      jest.spyOn(service, 'findById').mockResolvedValue(product);
       imageService.removeByEntity.mockResolvedValue(undefined);
       productRepository.delete?.mockResolvedValue({ affected: 1 });
 
@@ -716,7 +906,7 @@ describe('ProductsService', () => {
     // never succeed — it used to surface as a 500 from Postgres.
     it('refuses to delete a product that has been ordered', async () => {
       const product = makeProduct({ id: 'product-1', sellerId: 'seller-1' });
-      jest.spyOn(service, 'findOne').mockResolvedValue(product);
+      jest.spyOn(service, 'findById').mockResolvedValue(product);
       transactionItemRepository.count?.mockResolvedValue(1);
 
       await expect(
@@ -730,13 +920,104 @@ describe('ProductsService', () => {
     });
   });
 
-  describe('toggleFavorite', () => {
+  describe('markAsSold', () => {
+    it('marks the listing sold and drops its cached copies', async () => {
+      const product = makeProduct({
+        id: 'product-1',
+        sellerId: 'seller-1',
+        categoryId: 'category-1',
+      });
+      jest
+        .spyOn(service, 'findById')
+        .mockResolvedValueOnce(product)
+        .mockResolvedValueOnce({ ...product, status: ProductStatus.SOLD });
+
+      const result = await service.markAsSold('product-1', 'seller-1');
+
+      expect(productRepository.update).toHaveBeenCalledWith('product-1', {
+        status: ProductStatus.SOLD,
+      });
+      expect(cacheService.invalidateProductCache).toHaveBeenCalledWith(
+        'product-1',
+        'seller-1',
+        'category-1',
+      );
+      expect(result.status).toBe(ProductStatus.SOLD);
+    });
+
+    it("refuses to mark someone else's listing sold", async () => {
+      jest
+        .spyOn(service, 'findById')
+        .mockResolvedValue(makeProduct({ sellerId: 'seller-1' }));
+
+      await expect(
+        service.markAsSold('product-1', 'other-user'),
+      ).rejects.toThrow(ForbiddenException);
+      expect(productRepository.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('addFavorite', () => {
+    beforeEach(() => {
+      productRepository.findOne?.mockResolvedValue(makeProduct());
+    });
+
+    it('adds the favourite and bumps the count once', async () => {
+      entityManager.qb.execute
+        .mockResolvedValueOnce({ raw: [{ id: 'fav-1' }] }) // insert
+        .mockResolvedValueOnce({ raw: [{ favoriteCount: 3 }] }); // counter
+
+      const result = await service.addFavorite('user-1', 'product-1');
+
+      expect(entityManager.qb.values).toHaveBeenCalledWith({
+        userId: 'user-1',
+        productId: 'product-1',
+      });
+      // ON CONFLICT DO NOTHING: a second insert can't hit the unique index
+      expect(entityManager.qb.orIgnore).toHaveBeenCalled();
+      expect(entityManager.qb.set).toHaveBeenCalledWith({
+        favoriteCount: expect.any(Function) as unknown,
+      });
+      expect(result).toEqual({
+        isFavorited: true,
+        favoriteCount: 3,
+        message: 'Added to favorites',
+      });
+    });
+
+    it('is a no-op when the product is already favourited', async () => {
+      entityManager.qb.execute.mockResolvedValueOnce({ raw: [] });
+      entityManager.manager.findOne.mockResolvedValue({ favoriteCount: 4 });
+
+      const result = await service.addFavorite('user-1', 'product-1');
+
+      // Only the insert ran; the counter was read, not moved
+      expect(entityManager.qb.execute).toHaveBeenCalledTimes(1);
+      expect(entityManager.qb.update).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        isFavorited: true,
+        favoriteCount: 4,
+        message: 'Already in favorites',
+      });
+    });
+
     it('throws when product is missing', async () => {
       productRepository.findOne?.mockResolvedValue(null);
 
-      await expect(service.toggleFavorite('user-1', 'missing')).rejects.toThrow(
+      await expect(service.addFavorite('user-1', 'missing')).rejects.toThrow(
         new NotFoundException('Product with ID missing not found'),
       );
+    });
+
+    it("returns 404 for someone else's hidden listing", async () => {
+      productRepository.findOne?.mockResolvedValue(
+        makeProduct({ status: ProductStatus.HIDDEN, sellerId: 'seller-1' }),
+      );
+
+      await expect(service.addFavorite('user-1', 'product-1')).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(productRepository.manager.transaction).not.toHaveBeenCalled();
     });
 
     it('throws when product is unavailable', async () => {
@@ -744,70 +1025,114 @@ describe('ProductsService', () => {
         makeProduct({ id: 'product-1', isAvailable: false }),
       );
 
-      await expect(
-        service.toggleFavorite('user-1', 'product-1'),
-      ).rejects.toThrow(
+      await expect(service.addFavorite('user-1', 'product-1')).rejects.toThrow(
         new BadRequestException('Product with ID product-1 is not available'),
       );
     });
+  });
 
-    it('removes existing favorite and decrements count', async () => {
-      productRepository.findOne?.mockResolvedValue(
-        makeProduct({ id: 'product-1' }),
-      );
-      userFavoriteRepository.findOne?.mockResolvedValue({
-        id: 'fav-1',
+  describe('removeFavorite', () => {
+    beforeEach(() => {
+      productRepository.findOne?.mockResolvedValue(makeProduct());
+    });
+
+    it('removes the favourite and lowers the count once', async () => {
+      entityManager.manager.delete.mockResolvedValue({ affected: 1 });
+      entityManager.qb.execute.mockResolvedValueOnce({
+        raw: [{ favoriteCount: 1 }],
+      });
+
+      const result = await service.removeFavorite('user-1', 'product-1');
+
+      expect(entityManager.manager.delete).toHaveBeenCalledWith(UserFavorite, {
         userId: 'user-1',
         productId: 'product-1',
       });
-      userFavoriteRepository.remove?.mockResolvedValue(undefined);
-      productRepository.decrement?.mockResolvedValue({ affected: 1 });
-      userFavoriteRepository.count?.mockResolvedValue(3);
-
-      const result = await service.toggleFavorite('user-1', 'product-1');
-
-      expect(userFavoriteRepository.remove).toHaveBeenCalled();
-      expect(productRepository.decrement).toHaveBeenCalledWith(
-        { id: 'product-1' },
-        'favoriteCount',
-        1,
-      );
+      expect(entityManager.qb.update).toHaveBeenCalledWith(Product);
       expect(result).toEqual({
         isFavorited: false,
-        favoriteCount: 3,
+        favoriteCount: 1,
         message: 'Removed from favorites',
       });
     });
 
-    it('adds favorite and increments count when not yet favorited', async () => {
-      productRepository.findOne?.mockResolvedValue(
-        makeProduct({ id: 'product-1' }),
-      );
-      userFavoriteRepository.findOne?.mockResolvedValue(null);
-      userFavoriteRepository.create?.mockReturnValue({
-        userId: 'user-1',
-        productId: 'product-1',
+    it('is a no-op when the product is not favourited', async () => {
+      entityManager.manager.delete.mockResolvedValue({ affected: 0 });
+      entityManager.manager.findOne.mockResolvedValue({ favoriteCount: 2 });
+
+      const result = await service.removeFavorite('user-1', 'product-1');
+
+      expect(entityManager.qb.update).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        isFavorited: false,
+        favoriteCount: 2,
+        message: 'Not in favorites',
       });
-      userFavoriteRepository.save?.mockResolvedValue(undefined);
-      productRepository.increment?.mockResolvedValue({ affected: 1 });
-      userFavoriteRepository.count?.mockResolvedValue(4);
+    });
+
+    it('still removes a favourite once the listing is hidden', async () => {
+      productRepository.findOne?.mockResolvedValue(
+        makeProduct({ status: ProductStatus.HIDDEN, isAvailable: false }),
+      );
+      entityManager.manager.delete.mockResolvedValue({ affected: 1 });
+      entityManager.qb.execute.mockResolvedValueOnce({
+        raw: [{ favoriteCount: 0 }],
+      });
+
+      await expect(
+        service.removeFavorite('user-1', 'product-1'),
+      ).resolves.toEqual(
+        expect.objectContaining({ message: 'Removed from favorites' }),
+      );
+    });
+
+    it("returns 404 for someone else's hidden listing they never favourited", async () => {
+      productRepository.findOne?.mockResolvedValue(
+        makeProduct({ status: ProductStatus.HIDDEN, sellerId: 'seller-1' }),
+      );
+      entityManager.manager.delete.mockResolvedValue({ affected: 0 });
+
+      await expect(
+        service.removeFavorite('user-1', 'product-1'),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('throws when product is missing', async () => {
+      productRepository.findOne?.mockResolvedValue(null);
+
+      await expect(service.removeFavorite('user-1', 'missing')).rejects.toThrow(
+        new NotFoundException('Product with ID missing not found'),
+      );
+    });
+  });
+
+  describe('toggleFavorite', () => {
+    it('removes the favourite when there is one', async () => {
+      userFavoriteRepository.exists?.mockResolvedValue(true);
+      const remove = jest.spyOn(service, 'removeFavorite').mockResolvedValue({
+        isFavorited: false,
+        favoriteCount: 3,
+        message: 'Removed from favorites',
+      });
 
       const result = await service.toggleFavorite('user-1', 'product-1');
 
-      expect(userFavoriteRepository.create).toHaveBeenCalledWith({
-        userId: 'user-1',
-        productId: 'product-1',
-      });
-      expect(productRepository.increment).toHaveBeenCalledWith(
-        { id: 'product-1' },
-        'favoriteCount',
-        1,
-      );
-      expect(result).toEqual({
+      expect(remove).toHaveBeenCalledWith('user-1', 'product-1');
+      expect(result.isFavorited).toBe(false);
+    });
+
+    it('adds the favourite when there is none', async () => {
+      userFavoriteRepository.exists?.mockResolvedValue(false);
+      const add = jest.spyOn(service, 'addFavorite').mockResolvedValue({
         isFavorited: true,
         favoriteCount: 4,
         message: 'Added to favorites',
       });
+
+      const result = await service.toggleFavorite('user-1', 'product-1');
+
+      expect(add).toHaveBeenCalledWith('user-1', 'product-1');
+      expect(result.isFavorited).toBe(true);
     });
   });
 
@@ -843,21 +1168,37 @@ describe('ProductsService', () => {
       });
     });
 
-    it('clearAllFavorites removes all user favorites and returns count', async () => {
-      const favorites = [
-        { id: 'fav-1', userId: 'user-1', productId: 'p1' },
-        { id: 'fav-2', userId: 'user-1', productId: 'p2' },
-      ];
-      userFavoriteRepository.find?.mockResolvedValue(favorites);
-      userFavoriteRepository.remove?.mockResolvedValue(undefined);
+    it('clearAllFavorites removes the favourites and lowers those counts', async () => {
+      entityManager.qb.execute
+        .mockResolvedValueOnce({
+          raw: [{ productId: 'p1' }, { productId: 'p2' }],
+        })
+        .mockResolvedValueOnce({ raw: [] });
 
       const result = await service.clearAllFavorites('user-1');
 
-      expect(userFavoriteRepository.remove).toHaveBeenCalledWith(favorites);
+      expect(entityManager.qb.delete).toHaveBeenCalled();
+      expect(entityManager.qb.where).toHaveBeenNthCalledWith(1, {
+        userId: 'user-1',
+      });
+      // Exactly the products whose favourite was deleted lose one
+      expect(entityManager.qb.update).toHaveBeenCalledWith(Product);
+      expect(entityManager.qb.where).toHaveBeenNthCalledWith(2, {
+        id: In(['p1', 'p2']),
+      });
       expect(result).toEqual({
         message: 'All favorites cleared',
         count: 2,
       });
+    });
+
+    it('clearAllFavorites leaves counts alone when there was nothing to clear', async () => {
+      entityManager.qb.execute.mockResolvedValueOnce({ raw: [] });
+
+      const result = await service.clearAllFavorites('user-1');
+
+      expect(entityManager.qb.update).not.toHaveBeenCalled();
+      expect(result.count).toBe(0);
     });
   });
 
@@ -898,11 +1239,15 @@ describe('ProductsService', () => {
 
       const result = await service.getSellerProducts('seller-1');
 
+      expect(cacheService.getCachedSellerProducts).toHaveBeenCalledWith(
+        'seller-1',
+        'public',
+      );
       expect(productRepository.find).not.toHaveBeenCalled();
       expect(result).toEqual(cached);
     });
 
-    it('fetches seller products with images and caches them', async () => {
+    it('lists only active, reserved and sold listings on the public seller page', async () => {
       const products = [makeProduct({ id: 'product-1', sellerId: 'seller-1' })];
       const image = makeImage({ entityId: 'product-1' });
       cacheService.getCachedSellerProducts.mockResolvedValue(null);
@@ -914,6 +1259,38 @@ describe('ProductsService', () => {
       const result = await service.getSellerProducts('seller-1');
 
       expect(productRepository.find).toHaveBeenCalledWith({
+        where: {
+          sellerId: 'seller-1',
+          status: In([
+            ProductStatus.ACTIVE,
+            ProductStatus.RESERVED,
+            ProductStatus.SOLD,
+          ]),
+        },
+        relations: ['category'],
+        order: { createdAt: 'DESC' },
+      });
+      expect(cacheService.cacheSellerProducts).toHaveBeenCalledWith(
+        'seller-1',
+        expect.any(Array),
+        'public',
+      );
+      expect(result[0]).toEqual(expect.objectContaining({ images: [image] }));
+    });
+
+    it("lists every status of the seller's own products, cached separately", async () => {
+      cacheService.getCachedSellerProducts.mockResolvedValue(null);
+      productRepository.find?.mockResolvedValue([
+        makeProduct({ status: ProductStatus.HIDDEN }),
+      ]);
+
+      const result = await service.getMyProducts('seller-1');
+
+      expect(cacheService.getCachedSellerProducts).toHaveBeenCalledWith(
+        'seller-1',
+        'owner',
+      );
+      expect(productRepository.find).toHaveBeenCalledWith({
         where: { sellerId: 'seller-1' },
         relations: ['category'],
         order: { createdAt: 'DESC' },
@@ -921,8 +1298,9 @@ describe('ProductsService', () => {
       expect(cacheService.cacheSellerProducts).toHaveBeenCalledWith(
         'seller-1',
         expect.any(Array),
+        'owner',
       );
-      expect(result[0]).toEqual(expect.objectContaining({ images: [image] }));
+      expect(result[0].status).toBe(ProductStatus.HIDDEN);
     });
   });
 

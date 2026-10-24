@@ -45,7 +45,11 @@ describe('StripeWebhookController', () => {
   };
   let controllerClass: new (...args: never[]) => object;
   let stripeService: { constructWebhookEvent: jest.Mock };
-  let transactionService: { confirmPaymentFromWebhook: jest.Mock };
+  let transactionService: {
+    confirmPaymentFromWebhook: jest.Mock;
+    reconcileChargeRefund: jest.Mock;
+    recordDispute: jest.Mock;
+  };
 
   beforeEach(async () => {
     const moduleImport = await import('./stripe-webhook.controller');
@@ -66,6 +70,8 @@ describe('StripeWebhookController', () => {
           provide: TransactionService,
           useValue: {
             confirmPaymentFromWebhook: jest.fn(),
+            reconcileChargeRefund: jest.fn(),
+            recordDispute: jest.fn(),
           },
         },
       ],
@@ -184,6 +190,165 @@ describe('StripeWebhookController', () => {
 
     expect(transactionService.confirmPaymentFromWebhook).not.toHaveBeenCalled();
     expect(result).toEqual({ received: true });
+  });
+
+  const deliver = async (event: Stripe.Event) => {
+    stripeService.constructWebhookEvent.mockReturnValue(event);
+    return controller.handleWebhook(
+      makeRequest(Buffer.from('{"id":"evt_1"}')),
+      'sig_123',
+    );
+  };
+
+  // Refunds made in the Stripe dashboard reach the order only through here
+  it('reconciles charge.refunded against the order', async () => {
+    const result = await deliver(
+      asStripeEvent(
+        makeEvent({
+          type: 'charge.refunded',
+          data: {
+            object: {
+              id: 'ch_1',
+              object: 'charge',
+              payment_intent: 'pi_123',
+              amount: 34000,
+              amount_refunded: 10000,
+              refunded: false,
+            },
+          },
+        }),
+      ),
+    );
+
+    expect(transactionService.reconcileChargeRefund).toHaveBeenCalledWith({
+      chargeId: 'ch_1',
+      paymentIntentId: 'pi_123',
+      amountRefunded: 10000,
+      fullyRefunded: false,
+    });
+    expect(result).toEqual({ received: true });
+  });
+
+  it('accepts expanded payment intents on a charge', async () => {
+    await deliver(
+      asStripeEvent(
+        makeEvent({
+          type: 'charge.refunded',
+          data: {
+            object: {
+              id: 'ch_1',
+              object: 'charge',
+              payment_intent: { id: 'pi_123', object: 'payment_intent' },
+              amount_refunded: 34000,
+              refunded: true,
+            },
+          },
+        }),
+      ),
+    );
+
+    expect(transactionService.reconcileChargeRefund).toHaveBeenCalledWith(
+      expect.objectContaining({
+        paymentIntentId: 'pi_123',
+        fullyRefunded: true,
+      }),
+    );
+  });
+
+  it('skips a refunded charge with no payment intent', async () => {
+    const result = await deliver(
+      asStripeEvent(
+        makeEvent({
+          type: 'charge.refunded',
+          data: {
+            object: { id: 'ch_1', object: 'charge', payment_intent: null },
+          },
+        }),
+      ),
+    );
+
+    expect(transactionService.reconcileChargeRefund).not.toHaveBeenCalled();
+    expect(result).toEqual({ received: true });
+  });
+
+  it('records charge.dispute.created on the order', async () => {
+    await deliver(
+      asStripeEvent(
+        makeEvent({
+          type: 'charge.dispute.created',
+          data: {
+            object: {
+              id: 'dp_1',
+              object: 'dispute',
+              charge: 'ch_1',
+              payment_intent: 'pi_123',
+              amount: 34000,
+              reason: 'fraudulent',
+              status: 'needs_response',
+              created: 1790000000,
+            },
+          },
+        }),
+      ),
+    );
+
+    expect(transactionService.recordDispute).toHaveBeenCalledWith({
+      disputeId: 'dp_1',
+      chargeId: 'ch_1',
+      paymentIntentId: 'pi_123',
+      amount: 34000,
+      reason: 'fraudulent',
+      status: 'needs_response',
+      created: 1790000000,
+    });
+  });
+
+  it('only logs payment_intent.canceled', async () => {
+    const result = await deliver(
+      asStripeEvent(
+        makeEvent({
+          type: 'payment_intent.canceled',
+          data: {
+            object: {
+              id: 'pi_123',
+              object: 'payment_intent',
+              metadata: { transactionId: 'txn_123' },
+              cancellation_reason: 'abandoned',
+            },
+          },
+        }),
+      ),
+    );
+
+    expect(transactionService.confirmPaymentFromWebhook).not.toHaveBeenCalled();
+    expect(transactionService.reconcileChargeRefund).not.toHaveBeenCalled();
+    expect(result).toEqual({ received: true });
+  });
+
+  // A transient failure must reach Stripe as a 5xx so the event is retried
+  it('lets a reconciliation failure propagate', async () => {
+    transactionService.reconcileChargeRefund.mockRejectedValue(
+      new Error('connection reset'),
+    );
+
+    await expect(
+      deliver(
+        asStripeEvent(
+          makeEvent({
+            type: 'charge.refunded',
+            data: {
+              object: {
+                id: 'ch_1',
+                object: 'charge',
+                payment_intent: 'pi_123',
+                amount_refunded: 100,
+                refunded: false,
+              },
+            },
+          }),
+        ),
+      ),
+    ).rejects.toThrow('connection reset');
   });
 
   it('wraps Stripe verification failures as BadRequestException', async () => {

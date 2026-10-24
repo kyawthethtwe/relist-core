@@ -12,23 +12,31 @@ import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import { Cache } from 'cache-manager';
 import { randomBytes, randomUUID } from 'crypto';
+import { getPrimaryAppUrl } from 'src/common/utils/app-url';
 import { EmailService } from 'src/email/email.service';
 import { User } from 'src/users/entities/user/user.entity';
 import { UsersService } from 'src/users/users.service';
+import { DEMO_ACCOUNTS, DemoRole } from './demo-accounts';
+import { EmailVerificationService } from './email-verification.service';
 import {
   AccessTokenPayload,
   RefreshTokenPayload,
 } from './interfaces/jwt-payload.interface';
+import {
+  resolveTokenLifetimes,
+  TokenLifetimes,
+  toJwtExpiresIn,
+} from './token-lifetimes';
 @Injectable()
 export class AuthService {
   private readonly MAX_LOGIN_ATTEMPTS = 5;
   // cache-manager v6 TTLs are in milliseconds
   private readonly LOGIN_ATTEMPT_WINDOW = 15 * 60 * 1000; // 15 minutes
   private readonly PASSWORD_RESET_EXPIRY = 60 * 60 * 1000; // 1 hour
-  private readonly DEFAULT_REFRESH_TOKEN_TTL = 7 * 24 * 60 * 60 * 1000; // 7 days
   // How long a just-rotated refresh token stays acceptable, so concurrent
   // refreshes from two tabs are not mistaken for a replay attack
   private readonly REFRESH_ROTATION_GRACE = 30 * 1000; // 30 seconds
+  private readonly tokenLifetimes: TokenLifetimes;
 
   constructor(
     private usersService: UsersService,
@@ -36,6 +44,7 @@ export class AuthService {
     private configService: ConfigService,
     private emailService: EmailService,
     @Inject(CACHE_MANAGER) private cacheManager: Cache,
+    private emailVerificationService: EmailVerificationService,
   ) {
     // @nestjs/jwt quietly signs with JWT_SECRET when the refresh secret is
     // unset, and one key for both token kinds leaves only the tokenType claim
@@ -47,6 +56,10 @@ export class AuthService {
     if (refreshSecret === this.configService.get<string>('JWT_SECRET')) {
       throw new Error('JWT_REFRESH_SECRET must be different from JWT_SECRET');
     }
+
+    // Parsed once, here, so an unusable JWT_EXPIRES_IN or
+    // REFRESH_TOKEN_EXPIRES_IN stops the boot rather than failing every login
+    this.tokenLifetimes = resolveTokenLifetimes(this.configService);
   }
 
   async validateUser(
@@ -86,7 +99,7 @@ export class AuthService {
     await this.cacheManager.set(
       this.refreshTokenKey(user.id, sessionId),
       refreshToken,
-      this.getRefreshTokenTtlMs(),
+      this.tokenLifetimes.refreshTokenMs,
     );
 
     return {
@@ -100,8 +113,27 @@ export class AuthService {
         phone: user.phone,
         avatarUrl: user.avatarUrl,
         address: user.address,
+        emailVerifiedAt: user.emailVerifiedAt ?? null,
       },
     };
+  }
+
+  // Signs in as a seeded demo account without its password, so portfolio
+  // visitors can try every role in one click. Off unless
+  // DEMO_LOGIN_ENABLED=true, and then it reads as a missing route: anyone
+  // can act as these accounts, admin included, so it belongs only on a
+  // deployment whose data is disposable (Stripe in test mode).
+  async demoLogin(role: DemoRole) {
+    if (this.configService.get<string>('DEMO_LOGIN_ENABLED') !== 'true') {
+      throw new NotFoundException('Cannot POST /auth/demo-login');
+    }
+    const user = await this.usersService.findByEmail(DEMO_ACCOUNTS[role]);
+    if (!user) {
+      throw new NotFoundException(
+        `The demo ${role} account does not exist; run the seed`,
+      );
+    }
+    return this.login(user);
   }
 
   // Refresh tokens are single-use: each call retires the presented token and
@@ -171,7 +203,7 @@ export class AuthService {
     await this.cacheManager.set(
       this.refreshTokenKey(userId, sessionId),
       newRefreshToken,
-      this.getRefreshTokenTtlMs(),
+      this.tokenLifetimes.refreshTokenMs,
     );
 
     return {
@@ -195,12 +227,16 @@ export class AuthService {
 
     const user = await this.usersService.create(email, password, name);
 
-    // Fire-and-forget welcome email so registration is not blocked by email failures
-    this.sendWelcomeEmail(user).catch((err: unknown) => {
-      const message =
-        err instanceof Error ? err.message : JSON.stringify(err ?? {});
-      console.error('Failed to send welcome email:', message);
-    });
+    // Fire-and-forget so registration is not blocked by email failures. The
+    // welcome email carries the verification link; a lost one can be resent
+    // from the account.
+    this.emailVerificationService
+      .sendVerificationEmail(user, { welcome: true })
+      .catch((err: unknown) => {
+        const message =
+          err instanceof Error ? err.message : JSON.stringify(err ?? {});
+        console.error('Failed to send welcome email:', message);
+      });
 
     return this.login(user);
   }
@@ -297,6 +333,10 @@ export class AuthService {
     // attacker's refresh token stays valid for its full lifetime and keeps
     // minting access tokens, while the victim is told the reset succeeded.
     await this.revokeAllSessions(user.id);
+    // The email-change notice tells an owner who didn't ask for the change
+    // to reset their password, so the reset has to stop it: otherwise whoever
+    // asked could still confirm from the new inbox.
+    await this.usersService.clearPendingEmailChange(user.id);
   }
 
   async validateToken(token: string): Promise<boolean> {
@@ -323,7 +363,7 @@ export class AuthService {
     };
     return this.jwtService.sign(payload, {
       secret: this.configService.get('JWT_SECRET'),
-      expiresIn: this.configService.get('JWT_EXPIRES_IN'),
+      expiresIn: toJwtExpiresIn(this.tokenLifetimes.accessTokenMs),
     });
   }
 
@@ -345,7 +385,7 @@ export class AuthService {
     };
     return this.jwtService.sign(payload, {
       secret: this.configService.get('JWT_REFRESH_SECRET'),
-      expiresIn: this.configService.get('REFRESH_TOKEN_EXPIRES_IN'),
+      expiresIn: toJwtExpiresIn(this.tokenLifetimes.refreshTokenMs),
     });
   }
 
@@ -405,7 +445,7 @@ export class AuthService {
       Date.now(),
       // Must outlast every refresh token issued before it, including one
       // minted by a refresh racing this call. After that it guards nothing.
-      2 * this.getRefreshTokenTtlMs(),
+      2 * this.tokenLifetimes.refreshTokenMs,
     );
   }
 
@@ -453,60 +493,7 @@ export class AuthService {
     );
   }
 
-  private async sendWelcomeEmail(user: User): Promise<void> {
-    // APP_URL can be a comma-separated origin list; link to the primary one
-    const appUrl = this.getPrimaryAppUrl() || '';
-    const subject = 'Welcome to Second-Hand Exchange';
-    const verificationHint = appUrl
-      ? `<p>You can start exploring right away at <a href="${appUrl}">${appUrl}</a>.</p>`
-      : '';
-
-    await this.emailService.sendEmail({
-      to: user.email,
-      subject,
-      html: `
-        <h1>Hi ${user.name || 'there'}, welcome aboard!</h1>
-        <p>Your account has been created successfully.</p>
-        ${verificationHint}
-        <p>If you did not sign up, please ignore this email.</p>
-      `,
-    });
-  }
-
-  // REFRESH_TOKEN_EXPIRES_IN is a JWT duration string like '7d'; the cache
-  // TTL must be a number of milliseconds.
-  private getRefreshTokenTtlMs(): number {
-    const value = this.configService.get<string>('REFRESH_TOKEN_EXPIRES_IN');
-    if (!value) return this.DEFAULT_REFRESH_TOKEN_TTL;
-
-    const directNumber = Number(value);
-    if (!Number.isNaN(directNumber) && directNumber > 0) {
-      return directNumber * 1000; // bare numbers are seconds (JWT convention)
-    }
-
-    const match = /^(\d+)\s*([smhd])$/i.exec(value.trim());
-    if (!match) return this.DEFAULT_REFRESH_TOKEN_TTL;
-
-    const amount = Number(match[1]);
-    const multipliers: Record<string, number> = {
-      s: 1000,
-      m: 60_000,
-      h: 3_600_000,
-      d: 86_400_000,
-    };
-    return amount * multipliers[match[2].toLowerCase()];
-  }
-
   private getPrimaryAppUrl(): string | null {
-    const raw = this.configService.get<string>('APP_URL');
-    if (!raw) return null;
-
-    const primary = raw
-      .split(',')
-      .map((value) => value.trim())
-      .find(Boolean);
-
-    if (!primary) return null;
-    return primary.endsWith('/') ? primary.slice(0, -1) : primary;
+    return getPrimaryAppUrl(this.configService.get<string>('APP_URL'));
   }
 }

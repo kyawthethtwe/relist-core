@@ -23,11 +23,16 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { User } from '../users/entities/user/user.entity';
 import { UserRole } from '../users/entities/user/user.entity';
+import { CancelReasonDto } from './dto/cancel-reason.dto';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
 import { CreatePaymentIntentDto } from './dto/payment-intent.dto';
 import { TransactionQueryDto } from './dto/transaction-query.dto';
-import { UpdateTransactionItemDto } from './dto/update-transaction-item.dto';
+import { ReturnRequestDto } from './dto/return-request.dto';
 import { UpdateTransactionDto } from './dto/update-transaction.dto';
+import {
+  DeliveryRunResult,
+  DeliverySimulationService,
+} from './delivery-simulation.service';
 import { TransactionService } from './transaction.service';
 
 interface AuthenticatedRequest extends Request {
@@ -37,7 +42,10 @@ interface AuthenticatedRequest extends Request {
 @ApiTags('Transactions')
 @Controller('transaction')
 export class TransactionController {
-  constructor(private readonly transactionService: TransactionService) {}
+  constructor(
+    private readonly transactionService: TransactionService,
+    private readonly deliverySimulationService: DeliverySimulationService,
+  ) {}
 
   // Create transaction (buyer only)
   // POST /transaction
@@ -228,35 +236,123 @@ export class TransactionController {
   cancelTransaction(
     @Param('id') id: string,
     @Req() req: AuthenticatedRequest,
-    @Body('reason') reason?: string,
+    @Body(ValidationPipe) body?: CancelReasonDto,
   ) {
     // Use authenticated user ID - only buyer can cancel
-    return this.transactionService.cancelTransaction(id, req.user.id, reason);
+    return this.transactionService.cancelTransaction(
+      id,
+      req.user.id,
+      body?.reason,
+    );
   }
 
-  // Update transaction item status
-  // PATCH /transaction/item/:itemId
-  @Patch('item/:itemId')
+  // Cancel one item of a paid order before it ships (buyer only); refunds
+  // that item. Unpaid orders are cancelled whole via DELETE /transaction/:id.
+  // DELETE /transaction/item/:itemId
+  @Delete('item/:itemId')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('JWT-auth')
-  @ApiOperation({ summary: 'Update transaction item status' })
+  @ApiOperation({ summary: 'Cancel and refund one unshipped item (buyer)' })
   @ApiResponse({
     status: 200,
-    description: 'Transaction item updated successfully',
+    description: 'Item cancelled and refunded; returns the order',
   })
+  @ApiResponse({ status: 400, description: 'Item cannot be cancelled' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Not the buyer' })
   @ApiResponse({ status: 404, description: 'Transaction item not found' })
-  updateTransactionItem(
+  @ApiResponse({
+    status: 502,
+    description: 'Refund sent to Stripe but not confirmed',
+  })
+  cancelTransactionItem(
     @Param('itemId') itemId: string,
-    @Body(ValidationPipe) updateItemDto: UpdateTransactionItemDto,
     @Req() req: AuthenticatedRequest,
+    @Body(ValidationPipe) body?: CancelReasonDto,
   ) {
-    // Use authenticated user ID - only seller can update their items
-    return this.transactionService.updateTransactionItem(
+    return this.transactionService.cancelTransactionItem(
       itemId,
       req.user.id,
-      updateItemDto,
+      body?.reason,
     );
+  }
+
+  // Refund one item at any stage (admin only)
+  // POST /transaction/item/:itemId/refund
+  @Post('item/:itemId/refund')
+  @UseGuards(JwtAuthGuard)
+  @Roles(UserRole.ADMIN)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Refund one item (admin only)' })
+  @ApiResponse({
+    status: 201,
+    description: 'Item refunded; returns the order',
+  })
+  @ApiResponse({ status: 400, description: 'Item cannot be refunded' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 404, description: 'Transaction item not found' })
+  @ApiResponse({
+    status: 502,
+    description: 'Refund sent to Stripe but not confirmed',
+  })
+  refundTransactionItem(
+    @Param('itemId') itemId: string,
+    @Req() req: AuthenticatedRequest,
+    @Body(ValidationPipe) body?: CancelReasonDto,
+  ) {
+    return this.transactionService.refundTransactionItem(
+      itemId,
+      req.user.id,
+      body?.reason,
+    );
+  }
+
+  // Ask to send a delivered item back (buyer only), within 7 days of
+  // delivery. The next delivery run refunds and restocks it.
+  // POST /transaction/item/:itemId/return
+  @Post('item/:itemId/return')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({ summary: 'Request a return of one delivered item (buyer)' })
+  @ApiResponse({
+    status: 201,
+    description: 'Return requested; returns the order',
+  })
+  @ApiResponse({ status: 400, description: 'Item cannot be returned' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Not the buyer' })
+  @ApiResponse({ status: 404, description: 'Transaction item not found' })
+  requestReturn(
+    @Param('itemId') itemId: string,
+    @Req() req: AuthenticatedRequest,
+    @Body(ValidationPipe) body: ReturnRequestDto,
+  ) {
+    return this.transactionService.requestReturn(
+      itemId,
+      req.user.id,
+      body.reason,
+    );
+  }
+
+  // Run the daily delivery simulation now (admin only), for demos
+  // POST /transaction/delivery/run
+  @Post('delivery/run')
+  @UseGuards(JwtAuthGuard)
+  @Roles(UserRole.ADMIN)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Move every order one delivery step now (admin only)',
+  })
+  @ApiResponse({
+    status: 201,
+    description: 'How many items were delivered, shipped, returned, skipped',
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 409, description: 'A run is already in progress' })
+  runDelivery(): Promise<DeliveryRunResult> {
+    return this.deliverySimulationService.run();
   }
 
   // Payment integration routes

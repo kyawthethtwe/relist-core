@@ -8,23 +8,38 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Image, ImageType } from 'src/images/entities/image.entity';
-import { Brackets, In, Repository } from 'typeorm';
+import { Brackets, EntityManager, In, Repository } from 'typeorm';
 import { CategoryService } from '../category/category.service';
 import { ImagesService } from '../images/images.service';
 import { CreateProductDto } from './dto/create-product.dto';
 import { ProductQueryDto } from './dto/product-query.dto';
 import { ProductSearchDto } from './dto/product-search.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
-import { User } from '../users/entities/user/user.entity';
+import { User, UserRole } from '../users/entities/user/user.entity';
 import { Product, ProductStatus } from './entities/product.entity';
 import { TransactionItem } from '../transaction/entities/transaction-item.entity';
 import { UserFavorite } from './entities/user-favorite.entity';
 import {
+  FavoriteResult,
   ProductFilterOptions,
   ProductListResponse,
+  ProductViewer,
   ProductWithImages,
 } from './interfaces/product-filter.interface';
-import { ProductCacheService } from './services/product-cache.service';
+import {
+  ProductCacheService,
+  SellerListingScope,
+} from './services/product-cache.service';
+
+// Listings anyone can open or see on a seller's page. Reserved and sold ones
+// stay reachable so shared links and order history keep working; hidden,
+// pending-review and expired listings exist only for their seller and admins.
+const PUBLIC_PRODUCT_STATUSES: readonly ProductStatus[] = [
+  ProductStatus.ACTIVE,
+  ProductStatus.RESERVED,
+  ProductStatus.SOLD,
+];
+
 @Injectable()
 export class ProductsService {
   // private readonly logger = new Logger(ProductsService.name);
@@ -55,6 +70,26 @@ export class ProductsService {
       ...product,
       seller: this.toPublicSeller(product.seller),
     }));
+  }
+
+  private isOwnerOrAdmin(
+    product: Pick<Product, 'sellerId'>,
+    viewer?: ProductViewer,
+  ): boolean {
+    return (
+      !!viewer &&
+      (viewer.id === product.sellerId || viewer.role === UserRole.ADMIN)
+    );
+  }
+
+  private canView(
+    product: Pick<Product, 'sellerId' | 'status'>,
+    viewer?: ProductViewer,
+  ): boolean {
+    return (
+      PUBLIC_PRODUCT_STATUSES.includes(product.status) ||
+      this.isOwnerOrAdmin(product, viewer)
+    );
   }
 
   // Create a new product
@@ -257,25 +292,21 @@ export class ProductsService {
     };
   }
 
-  // Find a single product by ID and increment view count
+  // GET /products/:id, for anyone. Always read from the database so the
+  // visibility check sees the current status. viewer is the signed-in user,
+  // if any.
   async findOne(
     id: string,
-    incrementView: boolean = true,
+    viewer?: ProductViewer,
   ): Promise<ProductWithImages> {
-    // Try to get from cache first (only if not incrementing view)
-    if (!incrementView) {
-      const cachedProduct = await this.cacheService.getCachedProduct(id);
-      if (cachedProduct) {
-        return cachedProduct;
-      }
-    }
-
     const product = await this.productRepository.findOne({
       where: { id },
       relations: ['seller', 'category'],
     });
 
-    if (!product) {
+    // A listing the viewer may not see gets the same 404 as a missing one,
+    // so hidden listings can't be probed by id
+    if (!product || !this.canView(product, viewer)) {
       throw new NotFoundException(`Product with ID ${id} not found`);
     }
 
@@ -287,42 +318,92 @@ export class ProductsService {
       images,
     };
 
-    // Increment view count if requested
-    if (incrementView) {
+    // The seller's own visits (their edit page loads the listing through
+    // here) are not views. Counting one must not touch the caches: it used
+    // to flush the featured, search, seller and category caches on every
+    // page view.
+    if (viewer?.id !== product.sellerId) {
       await this.productRepository.increment({ id }, 'viewCount', 1);
       productWithImages.viewCount += 1;
+    }
 
-      // Invalidate cache since view count changed
-      await this.cacheService.invalidateProductCache(
-        id,
-        product.sellerId,
-        product.categoryId,
-      );
-    } else {
-      // Cache the product (with images, matching what we return) when not
-      // incrementing the view count
-      await this.cacheService.cacheProduct(productWithImages);
+    if (viewer) {
+      productWithImages.isFavorited = await this.userFavoriteRepository.exists({
+        where: { userId: viewer.id, productId: id },
+      });
     }
 
     return productWithImages;
   }
 
-  // Toggle favorite
-  async toggleFavorite(
-    userId: string,
-    productId: string,
-  ): Promise<{
-    isFavorited: boolean;
-    favoriteCount: number;
-    message: string;
-  }> {
-    // check the product exist
+  // GET /products/my-products/:id, for the seller's edit page: any status, no
+  // view count. The route is authenticated, so an expired access token gets
+  // a 401 and the frontend refreshes it; through the public GET /products/:id
+  // an expired token reads as anonymous and a hidden listing as a 404.
+  async findOwn(id: string, viewer: ProductViewer): Promise<ProductWithImages> {
     const product = await this.productRepository.findOne({
-      where: { id: productId },
-      select: ['id', 'title', 'isAvailable'],
+      where: { id },
+      relations: ['seller', 'category'],
+    });
+
+    // Someone else's listing gets the same 404 as a missing one
+    if (!product || !this.isOwnerOrAdmin(product, viewer)) {
+      throw new NotFoundException(`Product with ID ${id} not found`);
+    }
+
+    const images = await this.imageService.findByEntity(id, 'product');
+    return {
+      ...product,
+      seller: this.toPublicSeller(product.seller) as Product['seller'],
+      images,
+    };
+  }
+
+  // Loads a listing for update, remove and markAsSold, which do their own
+  // ownership checks: no visibility rule or view count, served from the
+  // product cache
+  async findById(id: string): Promise<ProductWithImages> {
+    const cachedProduct = await this.cacheService.getCachedProduct(id);
+    if (cachedProduct) {
+      return cachedProduct;
+    }
+
+    const product = await this.productRepository.findOne({
+      where: { id },
+      relations: ['seller', 'category'],
     });
 
     if (!product) {
+      throw new NotFoundException(`Product with ID ${id} not found`);
+    }
+
+    const images = await this.imageService.findByEntity(id, 'product');
+    const productWithImages: ProductWithImages = {
+      ...product,
+      seller: this.toPublicSeller(product.seller) as Product['seller'],
+      images,
+    };
+
+    // Cache the product with its images, matching what we return
+    await this.cacheService.cacheProduct(productWithImages);
+
+    return productWithImages;
+  }
+
+  // PUT /products/:id/favorite. Idempotent, so a double click or a second
+  // tab is harmless: the insert skips an existing (userId, productId) row
+  // instead of failing on the unique index, and favoriteCount only moves
+  // when a row was really added.
+  async addFavorite(
+    userId: string,
+    productId: string,
+  ): Promise<FavoriteResult> {
+    const product = await this.productRepository.findOne({
+      where: { id: productId },
+      select: ['id', 'sellerId', 'status', 'isAvailable'],
+    });
+
+    if (!product || !this.canView(product, { id: userId })) {
       throw new NotFoundException(`Product with ID ${productId} not found`);
     }
 
@@ -332,52 +413,126 @@ export class ProductsService {
       );
     }
 
-    // check if already favorited
-    const existingFavorite = await this.userFavoriteRepository.findOne({
+    // One transaction, so the row and the counter never disagree
+    const { added, favoriteCount } =
+      await this.productRepository.manager.transaction(async (manager) => {
+        const insert = await manager
+          .createQueryBuilder()
+          .insert()
+          .into(UserFavorite)
+          .values({ userId, productId })
+          .orIgnore()
+          .execute();
+        // ON CONFLICT DO NOTHING returns no row when the favourite existed
+        const added = (insert.raw as unknown[]).length > 0;
+        return {
+          added,
+          favoriteCount: added
+            ? await this.adjustFavoriteCount(manager, [productId], 1)
+            : await this.readFavoriteCount(manager, productId),
+        };
+      });
+
+    return {
+      isFavorited: true,
+      favoriteCount,
+      message: added ? 'Added to favorites' : 'Already in favorites',
+    };
+  }
+
+  // DELETE /products/:id/favorite. Idempotent, and allowed even once the
+  // listing is unavailable or hidden, so nobody is stuck with a favourite
+  // they can't remove.
+  async removeFavorite(
+    userId: string,
+    productId: string,
+  ): Promise<FavoriteResult> {
+    const product = await this.productRepository.findOne({
+      where: { id: productId },
+      select: ['id', 'sellerId', 'status'],
+    });
+
+    if (!product) {
+      throw new NotFoundException(`Product with ID ${productId} not found`);
+    }
+
+    const { removed, favoriteCount } =
+      await this.productRepository.manager.transaction(async (manager) => {
+        const result = await manager.delete(UserFavorite, {
+          userId,
+          productId,
+        });
+        const removed = !!result.affected;
+        return {
+          removed,
+          favoriteCount: removed
+            ? await this.adjustFavoriteCount(manager, [productId], -1)
+            : await this.readFavoriteCount(manager, productId),
+        };
+      });
+
+    // Nothing was removed: only someone who may see the listing learns that
+    // it exists
+    if (!removed && !this.canView(product, { id: userId })) {
+      throw new NotFoundException(`Product with ID ${productId} not found`);
+    }
+
+    return {
+      isFavorited: false,
+      favoriteCount,
+      message: removed ? 'Removed from favorites' : 'Not in favorites',
+    };
+  }
+
+  // PATCH /products/:id/favorite, kept for existing clients. PUT and DELETE
+  // say what the client wants, so retries and double clicks can't flip it
+  // back.
+  async toggleFavorite(
+    userId: string,
+    productId: string,
+  ): Promise<FavoriteResult> {
+    const isFavorited = await this.userFavoriteRepository.exists({
       where: { userId, productId },
     });
 
-    let isFavorited: boolean;
-    let message: string;
+    return isFavorited
+      ? this.removeFavorite(userId, productId)
+      : this.addFavorite(userId, productId);
+  }
 
-    if (existingFavorite) {
-      //remove from favorites
-      await this.userFavoriteRepository.remove(existingFavorite);
-      //update favorite count
-      await this.productRepository.decrement(
-        { id: productId },
-        'favoriteCount',
-        1,
-      );
-      isFavorited = false;
-      message = 'Removed from favorites';
-    } else {
-      // add to favorites
-      const favorite = this.userFavoriteRepository.create({
-        userId,
-        productId,
-      });
-      await this.userFavoriteRepository.save(favorite);
-      // update favorite count
-      await this.productRepository.increment(
-        { id: productId },
-        'favoriteCount',
-        1,
-      );
-      isFavorited = true;
-      message = 'Added to favorites';
-    }
-
-    // get updated favorite count
-    const favoriteCount = await this.userFavoriteRepository.count({
-      where: { productId },
+  // Read after a no-op insert or delete. Those wait for a concurrent request
+  // that touched the same row to commit, so this sees that request's count
+  // rather than one read before it.
+  private async readFavoriteCount(
+    manager: EntityManager,
+    productId: string,
+  ): Promise<number> {
+    const product = await manager.findOne(Product, {
+      where: { id: productId },
+      select: ['id', 'favoriteCount'],
     });
+    return product?.favoriteCount ?? 0;
+  }
 
-    return {
-      isFavorited,
-      favoriteCount,
-      message,
-    };
+  // Moves favoriteCount by delta on each product and returns the first one's
+  // new count. Callers only call it for rows they really inserted or
+  // deleted, which keeps the counter equal to the number of favourites.
+  private async adjustFavoriteCount(
+    manager: EntityManager,
+    productIds: string[],
+    delta: 1 | -1,
+  ): Promise<number> {
+    const result = await manager
+      .createQueryBuilder()
+      .update(Product)
+      .set({
+        favoriteCount: () => `GREATEST("favoriteCount" + (${delta}), 0)`,
+      })
+      .where({ id: In(productIds) })
+      .returning(['favoriteCount'])
+      .execute();
+    const rows = result.raw as Array<{ favoriteCount: number }>;
+    return rows[0]?.favoriteCount ?? 0;
   }
 
   // get user favorites
@@ -413,15 +568,31 @@ export class ProductsService {
   async clearAllFavorites(
     userId: string,
   ): Promise<{ message: string; count: number }> {
-    const favorites = await this.userFavoriteRepository.find({
-      where: { userId },
-    });
-    const count = favorites.length;
-    await this.userFavoriteRepository.remove(favorites);
+    // RETURNING names exactly the rows this delete removed, so each of those
+    // products loses one favourite. This used to leave favoriteCount
+    // untouched.
+    const productIds = await this.productRepository.manager.transaction(
+      async (manager) => {
+        const result = await manager
+          .createQueryBuilder()
+          .delete()
+          .from(UserFavorite)
+          .where({ userId })
+          .returning(['productId'])
+          .execute();
+        const ids = (result.raw as Array<{ productId: string }>).map(
+          (row) => row.productId,
+        );
+        if (ids.length > 0) {
+          await this.adjustFavoriteCount(manager, ids, -1);
+        }
+        return ids;
+      },
+    );
 
     return {
       message: 'All favorites cleared',
-      count,
+      count: productIds.length,
     };
   }
 
@@ -454,7 +625,7 @@ export class ProductsService {
     isAdmin: boolean = false,
     files?: Express.Multer.File[],
   ): Promise<Product> {
-    const product = await this.findOne(id, false);
+    const product = await this.findById(id);
 
     // Check if user is authorized to update
     if (!isAdmin && product.sellerId !== userId) {
@@ -493,7 +664,7 @@ export class ProductsService {
       product.categoryId,
     );
 
-    return this.findOne(id, false);
+    return this.findById(id);
   }
 
   // Adds uploaded files to a listing's gallery and deletes the photos named
@@ -562,7 +733,7 @@ export class ProductsService {
     userId: string,
     isAdmin: boolean = false,
   ): Promise<void> {
-    const product = await this.findOne(id, false);
+    const product = await this.findById(id);
 
     // Check authorization
     if (!isAdmin && product.sellerId !== userId) {
@@ -603,7 +774,7 @@ export class ProductsService {
 
   // Additional utility methods for marketplace features
   async markAsSold(id: string, sellerId: string): Promise<Product> {
-    const product = await this.findOne(id, false);
+    const product = await this.findById(id);
 
     if (product.sellerId !== sellerId) {
       throw new ForbiddenException(
@@ -612,7 +783,14 @@ export class ProductsService {
     }
 
     await this.productRepository.update(id, { status: ProductStatus.SOLD });
-    return this.findOne(id, false);
+    // Without this the cached copy kept the old status, and so did the
+    // listing returned below
+    await this.cacheService.invalidateProductCache(
+      id,
+      product.sellerId,
+      product.categoryId,
+    );
+    return this.findById(id);
   }
 
   async getFeaturedProducts(limit: number = 10): Promise<Product[]> {
@@ -638,18 +816,34 @@ export class ProductsService {
     return products;
   }
 
-  async getSellerProducts(
+  // GET /products/seller/:sellerId: what anyone may see of a seller
+  async getSellerProducts(sellerId: string): Promise<ProductWithImages[]> {
+    return this.loadSellerProducts(sellerId, 'public');
+  }
+
+  // GET /products/my-products: the seller's own listings in every status
+  async getMyProducts(sellerId: string): Promise<ProductWithImages[]> {
+    return this.loadSellerProducts(sellerId, 'owner');
+  }
+
+  private async loadSellerProducts(
     sellerId: string,
-  ): Promise<Product[] | ProductWithImages[]> {
+    scope: SellerListingScope,
+  ): Promise<ProductWithImages[]> {
     // Try to get from cache first
-    const cachedProducts =
-      await this.cacheService.getCachedSellerProducts(sellerId);
+    const cachedProducts = await this.cacheService.getCachedSellerProducts(
+      sellerId,
+      scope,
+    );
     if (cachedProducts) {
       return cachedProducts;
     }
 
     const products = await this.productRepository.find({
-      where: { sellerId },
+      where:
+        scope === 'owner'
+          ? { sellerId }
+          : { sellerId, status: In([...PUBLIC_PRODUCT_STATUSES]) },
       relations: ['category'],
       order: { createdAt: 'DESC' },
     });
@@ -664,7 +858,11 @@ export class ProductsService {
       images: imagesByProductId.get(product.id) || [],
     }));
     // Cache the results
-    await this.cacheService.cacheSellerProducts(sellerId, productsWithImages);
+    await this.cacheService.cacheSellerProducts(
+      sellerId,
+      productsWithImages,
+      scope,
+    );
 
     return productsWithImages;
   }

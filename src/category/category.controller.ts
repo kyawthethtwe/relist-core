@@ -202,6 +202,10 @@ export class CategoryController {
     description: 'Forbidden - Admin access required',
   })
   @ApiResponse({ status: 404, description: 'Category not found' })
+  @ApiResponse({
+    status: 409,
+    description: 'Category still has products',
+  })
   remove(@Param('id') id: string) {
     return this.categoryService.remove(id);
   }
