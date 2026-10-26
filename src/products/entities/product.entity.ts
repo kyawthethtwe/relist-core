@@ -33,7 +33,6 @@ export enum ProductStatus {
 @Index(['price', 'condition', 'status']) // Composite index for common queries
 @Index(['sellerId', 'status']) // Index for seller's products
 @Index(['categoryId', 'status', 'price']) // Index for category browsing
-@Index(['location']) // Index for location-based searches
 @Index(['createdAt']) // Index for sorting by date
 export class Product {
   @PrimaryGeneratedColumn('uuid')
@@ -62,18 +61,14 @@ export class Product {
   })
   status: ProductStatus;
 
-  // Dynamic attributes as JSON
+  // The listing's specs as label → value pairs ("Model", "Size", "Year
+  // bought"…): anything category-specific lives here rather than in a column
   @Column('jsonb', { nullable: true })
-  attributes: Record<string, any>;
+  attributes: Record<string, string> | null;
 
+  // Where the item is, as text for display ("Bangkok")
   @Column({ nullable: true })
   location: string;
-
-  @Column('float', { nullable: true })
-  latitude: number;
-
-  @Column('float', { nullable: true })
-  longitude: number;
 
   @ManyToOne(() => User, (user) => user.products)
   seller: User;
@@ -93,11 +88,6 @@ export class Product {
   @Column()
   categoryId: string;
 
-  @Column({ default: false })
-  isNegotiable: boolean;
-
-  @Column({ default: true })
-  isAvailable: boolean;
   // Analytics and engagement
   @Column({ default: 0 })
   viewCount: number;
@@ -114,33 +104,9 @@ export class Product {
   })
   originalPrice: number;
 
+  // A column rather than a spec because search matches on it
   @Column({ nullable: true })
   brand: string;
-
-  @Column({ nullable: true })
-  model: string;
-
-  @Column('int', { nullable: true })
-  yearOfPurchase: number;
-
-  @Column({ default: false })
-  hasWarranty: boolean;
-
-  @Column({ nullable: true })
-  warrantyExpiration: Date;
-
-  @Column({ nullable: true })
-  reasonForSelling: string;
-
-  @Column({ default: false })
-  isUrgentSale: boolean;
-
-  @Column({ nullable: true })
-  availableUntil: Date;
-
-  // URL of an optional 3D model (.glb/.gltf) hosted on Cloudinary
-  @Column({ nullable: true })
-  modelUrl: string;
 
   @CreateDateColumn()
   createdAt: Date;

@@ -8,7 +8,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { CategoryService } from '../category/category.service';
-import { Image, ImageType } from '../images/entities/image.entity';
+import { Image } from '../images/entities/image.entity';
 import { ImagesService } from '../images/images.service';
 import { CreateProductDto } from './dto/create-product.dto';
 import { ProductQueryDto } from './dto/product-query.dto';
@@ -62,28 +62,17 @@ const makeProduct = (overrides: Partial<Product> = {}): Product =>
     status: ProductStatus.ACTIVE,
     attributes: {},
     location: 'Bangkok',
-    latitude: 1,
-    longitude: 1,
     seller: undefined as unknown as Product['seller'],
     sellerId: 'seller-1',
     favoritedBy: [],
     images: [],
     category: undefined as unknown as Product['category'],
     categoryId: 'category-1',
-    isNegotiable: false,
-    isAvailable: true,
     viewCount: 5,
     favoriteCount: 2,
     quantity: 3,
     originalPrice: 150,
     brand: 'Brand',
-    model: 'Model',
-    yearOfPurchase: 2024,
-    hasWarranty: false,
-    warrantyExpiration: undefined as unknown as Date,
-    reasonForSelling: 'Upgrade',
-    isUrgentSale: false,
-    availableUntil: undefined as unknown as Date,
     createdAt: new Date('2026-01-01T00:00:00.000Z'),
     updatedAt: new Date('2026-01-01T00:00:00.000Z'),
     ...overrides,
@@ -94,15 +83,8 @@ const makeImage = (overrides: Partial<Image> = {}): Image =>
     id: 'img-1',
     url: 'https://example.com/1.jpg',
     publicId: 'public-1',
-    alt: 'image',
     isMain: true,
     order: 0,
-    width: 100,
-    height: 100,
-    format: 'jpg',
-    type: ImageType.PRODUCT,
-    entityId: 'product-1',
-    entityType: 'product',
     product: undefined as unknown as Product,
     productId: 'product-1',
     createdAt: new Date(),
@@ -114,6 +96,7 @@ const createQueryBuilderMock = (
   rows: Product[],
   total: number,
 ): {
+  leftJoin: jest.Mock;
   leftJoinAndSelect: jest.Mock;
   where: jest.Mock;
   andWhere: jest.Mock;
@@ -127,6 +110,7 @@ const createQueryBuilderMock = (
   getManyAndCount: jest.Mock;
 } => {
   const qb = {
+    leftJoin: jest.fn().mockReturnThis(),
     leftJoinAndSelect: jest.fn().mockReturnThis(),
     where: jest.fn().mockReturnThis(),
     andWhere: jest.fn().mockReturnThis(),
@@ -160,12 +144,12 @@ describe('ProductsService', () => {
     cacheSellerProducts: jest.Mock;
   };
   let imageService: {
-    addMultipleImages: jest.Mock;
-    findByEntity: jest.Mock;
-    findByEntities: jest.Mock;
-    removeByEntity: jest.Mock;
+    addProductImages: jest.Mock;
+    findByProduct: jest.Mock;
+    findCoversByProducts: jest.Mock;
+    removeByProduct: jest.Mock;
     remove: jest.Mock;
-    update: jest.Mock;
+    setCover: jest.Mock;
   };
   let categoryService: { findOne: jest.Mock };
 
@@ -215,12 +199,12 @@ describe('ProductsService', () => {
     };
 
     imageService = {
-      addMultipleImages: jest.fn(),
-      findByEntity: jest.fn(),
-      findByEntities: jest.fn().mockResolvedValue(new Map()),
-      removeByEntity: jest.fn(),
+      addProductImages: jest.fn(),
+      findByProduct: jest.fn(),
+      findCoversByProducts: jest.fn().mockResolvedValue(new Map()),
+      removeByProduct: jest.fn(),
       remove: jest.fn(),
-      update: jest.fn(),
+      setCover: jest.fn(),
     };
 
     categoryService = {
@@ -321,15 +305,14 @@ describe('ProductsService', () => {
       categoryService.findOne.mockResolvedValue({ id: 'category-1' });
       productRepository.create?.mockReturnValue(product);
       productRepository.save?.mockResolvedValue(product);
-      imageService.addMultipleImages.mockResolvedValue([makeImage()]);
+      imageService.addProductImages.mockResolvedValue([makeImage()]);
 
       await service.create(createDto, 'seller-1', files);
 
-      expect(imageService.addMultipleImages).toHaveBeenCalledWith(files, {
-        type: ImageType.PRODUCT,
-        entityId: product.id,
-        entityType: 'product',
-      });
+      expect(imageService.addProductImages).toHaveBeenCalledWith(
+        product.id,
+        files,
+      );
     });
 
     it('does not fail create when image upload fails', async () => {
@@ -338,7 +321,7 @@ describe('ProductsService', () => {
       categoryService.findOne.mockResolvedValue({ id: 'category-1' });
       productRepository.create?.mockReturnValue(product);
       productRepository.save?.mockResolvedValue(product);
-      imageService.addMultipleImages.mockRejectedValue(
+      imageService.addProductImages.mockRejectedValue(
         new Error('cloudinary down'),
       );
 
@@ -368,7 +351,13 @@ describe('ProductsService', () => {
         status: ProductStatus.ACTIVE,
       });
       expect(qb.andWhere).toHaveBeenCalledWith('product.quantity > 0');
-      expect(qb.addSelect).toHaveBeenCalled();
+      // Only what a card shows of the seller
+      expect(qb.leftJoin).toHaveBeenCalledWith('product.seller', 'seller');
+      expect(qb.addSelect).toHaveBeenCalledWith([
+        'seller.id',
+        'seller.name',
+        'seller.avatarUrl',
+      ]);
       expect(qb.skip).toHaveBeenCalledWith(10);
       expect(qb.take).toHaveBeenCalledWith(10);
       expect(result).toEqual({
@@ -383,8 +372,9 @@ describe('ProductsService', () => {
       const rows = [makeProduct({ id: 'product-1' })];
       const qb = createQueryBuilderMock(rows, 1);
       productRepository.createQueryBuilder?.mockReturnValue(qb);
-      imageService.findByEntities.mockResolvedValue(
-        new Map([['product-1', [makeImage({ entityId: 'product-1' })]]]),
+      const cover = makeImage();
+      imageService.findCoversByProducts.mockResolvedValue(
+        new Map([['product-1', cover]]),
       );
       userFavoriteRepository.find?.mockResolvedValue([
         { productId: 'product-1' },
@@ -395,10 +385,9 @@ describe('ProductsService', () => {
         userId: 'user-1',
       });
 
-      expect(imageService.findByEntities).toHaveBeenCalledWith(
-        ['product-1'],
-        'product',
-      );
+      expect(imageService.findCoversByProducts).toHaveBeenCalledWith([
+        'product-1',
+      ]);
       expect(userFavoriteRepository.find).toHaveBeenCalledWith(
         expect.objectContaining({
           where: {
@@ -409,7 +398,7 @@ describe('ProductsService', () => {
         }),
       );
       expect(result.products[0]).toEqual(
-        expect.objectContaining({ isFavorited: true }),
+        expect.objectContaining({ isFavorited: true, images: [cover] }),
       );
     });
   });
@@ -420,9 +409,7 @@ describe('ProductsService', () => {
     it('counts a view without flushing any cache', async () => {
       const product = makeProduct({ id: 'product-1', viewCount: 5 });
       productRepository.findOne?.mockResolvedValue(product);
-      imageService.findByEntity.mockResolvedValue([
-        makeImage({ entityId: product.id }),
-      ]);
+      imageService.findByProduct.mockResolvedValue([makeImage()]);
       productRepository.increment?.mockResolvedValue({ affected: 1 });
 
       const result = await service.findOne(product.id);
@@ -451,7 +438,7 @@ describe('ProductsService', () => {
     it("does not count the seller's own view", async () => {
       const product = makeProduct({ id: 'product-1', viewCount: 5 });
       productRepository.findOne?.mockResolvedValue(product);
-      imageService.findByEntity.mockResolvedValue([]);
+      imageService.findByProduct.mockResolvedValue([]);
 
       const result = await service.findOne(product.id, {
         id: product.sellerId,
@@ -464,7 +451,7 @@ describe('ProductsService', () => {
 
     it('says whether a signed-in viewer has favourited the listing', async () => {
       productRepository.findOne?.mockResolvedValue(makeProduct());
-      imageService.findByEntity.mockResolvedValue([]);
+      imageService.findByProduct.mockResolvedValue([]);
       userFavoriteRepository.exists?.mockResolvedValue(true);
 
       const result = await service.findOne('product-1', viewer);
@@ -477,7 +464,7 @@ describe('ProductsService', () => {
 
     it('leaves isFavorited out for anonymous requests', async () => {
       productRepository.findOne?.mockResolvedValue(makeProduct());
-      imageService.findByEntity.mockResolvedValue([]);
+      imageService.findByProduct.mockResolvedValue([]);
 
       const result = await service.findOne('product-1');
 
@@ -489,7 +476,7 @@ describe('ProductsService', () => {
       'shows a %s listing to anyone',
       async (status) => {
         productRepository.findOne?.mockResolvedValue(makeProduct({ status }));
-        imageService.findByEntity.mockResolvedValue([]);
+        imageService.findByProduct.mockResolvedValue([]);
 
         await expect(service.findOne('product-1')).resolves.toEqual(
           expect.objectContaining({ status }),
@@ -516,7 +503,7 @@ describe('ProductsService', () => {
       productRepository.findOne?.mockResolvedValue(
         makeProduct({ status: ProductStatus.HIDDEN, sellerId: 'seller-1' }),
       );
-      imageService.findByEntity.mockResolvedValue([]);
+      imageService.findByProduct.mockResolvedValue([]);
 
       await expect(
         service.findOne('product-1', { id: 'seller-1', role: UserRole.USER }),
@@ -529,7 +516,7 @@ describe('ProductsService', () => {
       productRepository.findOne?.mockResolvedValue(
         makeProduct({ status: ProductStatus.HIDDEN }),
       );
-      imageService.findByEntity.mockResolvedValue([]);
+      imageService.findByProduct.mockResolvedValue([]);
 
       await expect(
         service.findOne('product-1', { id: 'admin-1', role: UserRole.ADMIN }),
@@ -564,7 +551,7 @@ describe('ProductsService', () => {
       });
       cacheService.getCachedProduct.mockResolvedValue(null);
       productRepository.findOne?.mockResolvedValue(product);
-      imageService.findByEntity.mockResolvedValue([]);
+      imageService.findByProduct.mockResolvedValue([]);
 
       const result = await service.findById(product.id);
 
@@ -596,7 +583,7 @@ describe('ProductsService', () => {
 
     it("returns the seller's own hidden listing, without counting a view", async () => {
       productRepository.findOne?.mockResolvedValue(hidden());
-      imageService.findByEntity.mockResolvedValue([makeImage()]);
+      imageService.findByProduct.mockResolvedValue([makeImage()]);
 
       const result = await service.findOwn('product-1', {
         id: 'seller-1',
@@ -625,7 +612,7 @@ describe('ProductsService', () => {
 
     it('lets an admin load any listing', async () => {
       productRepository.findOne?.mockResolvedValue(hidden());
-      imageService.findByEntity.mockResolvedValue([]);
+      imageService.findByProduct.mockResolvedValue([]);
 
       await expect(
         service.findOwn('product-1', { id: 'admin-1', role: UserRole.ADMIN }),
@@ -672,8 +659,8 @@ describe('ProductsService', () => {
         .mockResolvedValue(
           makeProduct({ id: 'product-1', sellerId: 'seller-1' }),
         );
-      imageService.findByEntity.mockResolvedValue([]);
-      imageService.addMultipleImages.mockRejectedValue(
+      imageService.findByProduct.mockResolvedValue([]);
+      imageService.addProductImages.mockRejectedValue(
         new Error('upload failed'),
       );
 
@@ -735,8 +722,8 @@ describe('ProductsService', () => {
       });
 
       it('adds uploaded photos without deleting the existing ones', async () => {
-        imageService.findByEntity.mockResolvedValue([mainImage, secondImage]);
-        imageService.addMultipleImages.mockResolvedValue([
+        imageService.findByProduct.mockResolvedValue([mainImage, secondImage]);
+        imageService.addProductImages.mockResolvedValue([
           makeImage({ id: 'img-3', isMain: false, order: 2 }),
         ]);
 
@@ -748,11 +735,10 @@ describe('ProductsService', () => {
           files,
         );
 
-        expect(imageService.addMultipleImages).toHaveBeenCalledWith(files, {
-          type: ImageType.PRODUCT,
-          entityId: 'product-1',
-          entityType: 'product',
-        });
+        expect(imageService.addProductImages).toHaveBeenCalledWith(
+          'product-1',
+          files,
+        );
         expect(imageService.remove).not.toHaveBeenCalled();
         expect(productRepository.update).toHaveBeenCalledWith('product-1', {
           title: 'Updated',
@@ -760,7 +746,7 @@ describe('ProductsService', () => {
       });
 
       it('deletes only the removed photos and promotes a new main one', async () => {
-        imageService.findByEntity
+        imageService.findByProduct
           .mockResolvedValueOnce([mainImage, secondImage])
           .mockResolvedValueOnce([secondImage]);
 
@@ -772,9 +758,7 @@ describe('ProductsService', () => {
 
         expect(imageService.remove).toHaveBeenCalledTimes(1);
         expect(imageService.remove).toHaveBeenCalledWith('img-1');
-        expect(imageService.update).toHaveBeenCalledWith('img-2', {
-          isMain: true,
-        });
+        expect(imageService.setCover).toHaveBeenCalledWith('img-2');
         // removeImageIds is not a product column
         expect(productRepository.update).toHaveBeenCalledWith('product-1', {
           title: 'Updated',
@@ -783,13 +767,13 @@ describe('ProductsService', () => {
 
       it('uploads new photos before deleting removed ones', async () => {
         const calls: string[] = [];
-        imageService.findByEntity
+        imageService.findByProduct
           .mockResolvedValueOnce([mainImage, secondImage])
           .mockResolvedValueOnce([
             secondImage,
             makeImage({ id: 'img-3', isMain: false, order: 2 }),
           ]);
-        imageService.addMultipleImages.mockImplementation(() => {
+        imageService.addProductImages.mockImplementation(() => {
           calls.push('add');
           return Promise.resolve([]);
         });
@@ -810,8 +794,8 @@ describe('ProductsService', () => {
       });
 
       it('keeps every existing photo when the upload fails', async () => {
-        imageService.findByEntity.mockResolvedValue([mainImage, secondImage]);
-        imageService.addMultipleImages.mockRejectedValue(
+        imageService.findByProduct.mockResolvedValue([mainImage, secondImage]);
+        imageService.addProductImages.mockRejectedValue(
           new Error('upload failed'),
         );
 
@@ -831,7 +815,7 @@ describe('ProductsService', () => {
       });
 
       it("refuses to remove a photo from another seller's listing", async () => {
-        imageService.findByEntity.mockResolvedValue([mainImage, secondImage]);
+        imageService.findByProduct.mockResolvedValue([mainImage, secondImage]);
 
         await expect(
           service.update(
@@ -842,12 +826,12 @@ describe('ProductsService', () => {
             files,
           ),
         ).rejects.toThrow(BadRequestException);
-        expect(imageService.addMultipleImages).not.toHaveBeenCalled();
+        expect(imageService.addProductImages).not.toHaveBeenCalled();
         expect(imageService.remove).not.toHaveBeenCalled();
       });
 
       it('skips the column update when only photos changed', async () => {
-        imageService.findByEntity
+        imageService.findByProduct
           .mockResolvedValueOnce([mainImage, secondImage])
           .mockResolvedValueOnce([mainImage]);
 
@@ -859,7 +843,7 @@ describe('ProductsService', () => {
 
         expect(imageService.remove).toHaveBeenCalledWith('img-2');
         // The main photo survived, so nothing is promoted
-        expect(imageService.update).not.toHaveBeenCalled();
+        expect(imageService.setCover).not.toHaveBeenCalled();
         expect(productRepository.update).not.toHaveBeenCalled();
       });
     });
@@ -885,15 +869,12 @@ describe('ProductsService', () => {
         categoryId: 'category-1',
       });
       jest.spyOn(service, 'findById').mockResolvedValue(product);
-      imageService.removeByEntity.mockResolvedValue(undefined);
+      imageService.removeByProduct.mockResolvedValue(undefined);
       productRepository.delete?.mockResolvedValue({ affected: 1 });
 
       await service.remove(product.id, product.sellerId);
 
-      expect(imageService.removeByEntity).toHaveBeenCalledWith(
-        product.id,
-        'product',
-      );
+      expect(imageService.removeByProduct).toHaveBeenCalledWith(product.id);
       expect(productRepository.delete).toHaveBeenCalledWith(product.id);
       expect(cacheService.invalidateProductCache).toHaveBeenCalledWith(
         product.id,
@@ -915,7 +896,7 @@ describe('ProductsService', () => {
 
       // Critically, the images survive: the old order destroyed them in
       // Cloudinary and only then hit the database rejection
-      expect(imageService.removeByEntity).not.toHaveBeenCalled();
+      expect(imageService.removeByProduct).not.toHaveBeenCalled();
       expect(productRepository.delete).not.toHaveBeenCalled();
     });
   });
@@ -1019,16 +1000,6 @@ describe('ProductsService', () => {
       );
       expect(productRepository.manager.transaction).not.toHaveBeenCalled();
     });
-
-    it('throws when product is unavailable', async () => {
-      productRepository.findOne?.mockResolvedValue(
-        makeProduct({ id: 'product-1', isAvailable: false }),
-      );
-
-      await expect(service.addFavorite('user-1', 'product-1')).rejects.toThrow(
-        new BadRequestException('Product with ID product-1 is not available'),
-      );
-    });
   });
 
   describe('removeFavorite', () => {
@@ -1072,7 +1043,7 @@ describe('ProductsService', () => {
 
     it('still removes a favourite once the listing is hidden', async () => {
       productRepository.findOne?.mockResolvedValue(
-        makeProduct({ status: ProductStatus.HIDDEN, isAvailable: false }),
+        makeProduct({ status: ProductStatus.HIDDEN }),
       );
       entityManager.manager.delete.mockResolvedValue({ affected: 1 });
       entityManager.qb.execute.mockResolvedValueOnce({
@@ -1249,11 +1220,11 @@ describe('ProductsService', () => {
 
     it('lists only active, reserved and sold listings on the public seller page', async () => {
       const products = [makeProduct({ id: 'product-1', sellerId: 'seller-1' })];
-      const image = makeImage({ entityId: 'product-1' });
+      const image = makeImage();
       cacheService.getCachedSellerProducts.mockResolvedValue(null);
       productRepository.find?.mockResolvedValue(products);
-      imageService.findByEntities.mockResolvedValue(
-        new Map([['product-1', [image]]]),
+      imageService.findCoversByProducts.mockResolvedValue(
+        new Map([['product-1', image]]),
       );
 
       const result = await service.getSellerProducts('seller-1');
@@ -1301,32 +1272,6 @@ describe('ProductsService', () => {
         'owner',
       );
       expect(result[0].status).toBe(ProductStatus.HIDDEN);
-    });
-  });
-
-  describe('product image helpers', () => {
-    it('returns main image when one exists', async () => {
-      const second = makeImage({ id: 'img-2', isMain: false });
-      const main = makeImage({ id: 'img-1', isMain: true });
-      imageService.findByEntity.mockResolvedValue([second, main]);
-
-      const result = await service.getProductMainImage('product-1');
-
-      expect(result?.id).toBe('img-1');
-    });
-
-    it('falls back to first image, or null if no images', async () => {
-      const first = makeImage({ id: 'img-1', isMain: false });
-      imageService.findByEntity
-        .mockResolvedValueOnce([first])
-        .mockResolvedValueOnce([]);
-
-      await expect(service.getProductMainImage('product-1')).resolves.toEqual(
-        first,
-      );
-      await expect(
-        service.getProductMainImage('product-1'),
-      ).resolves.toBeNull();
     });
   });
 });

@@ -3,7 +3,6 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { User, UserRole } from '../users/entities/user/user.entity';
 import { CreateProductDto } from './dto/create-product.dto';
 import { ProductQueryDto } from './dto/product-query.dto';
-import { ProductSearchDto } from './dto/product-search.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import {
   Product,
@@ -23,28 +22,17 @@ const makeProduct = (overrides: Partial<Product> = {}): Product =>
     status: ProductStatus.ACTIVE,
     attributes: {},
     location: 'Bangkok',
-    latitude: 1,
-    longitude: 1,
     seller: undefined as unknown as Product['seller'],
     sellerId: 'seller-1',
     favoritedBy: [],
     images: [],
     category: undefined as unknown as Product['category'],
     categoryId: 'category-1',
-    isNegotiable: false,
-    isAvailable: true,
     viewCount: 5,
     favoriteCount: 2,
     quantity: 3,
     originalPrice: 150,
     brand: 'Brand',
-    model: 'Model',
-    yearOfPurchase: 2024,
-    hasWarranty: false,
-    warrantyExpiration: undefined as unknown as Date,
-    reasonForSelling: 'Upgrade',
-    isUrgentSale: false,
-    availableUntil: undefined as unknown as Date,
     createdAt: new Date('2026-01-01T00:00:00.000Z'),
     updatedAt: new Date('2026-01-01T00:00:00.000Z'),
     ...overrides,
@@ -55,7 +43,6 @@ describe('ProductsController', () => {
   let productsService: {
     create: jest.Mock;
     findAll: jest.Mock;
-    advancedSearch: jest.Mock;
     getFeaturedProducts: jest.Mock;
     getSellerProducts: jest.Mock;
     getMyProducts: jest.Mock;
@@ -69,14 +56,12 @@ describe('ProductsController', () => {
     getFavoriteCount: jest.Mock;
     clearAllFavorites: jest.Mock;
     remove: jest.Mock;
-    findNearby: jest.Mock;
   };
 
   beforeEach(async () => {
     productsService = {
       create: jest.fn(),
       findAll: jest.fn(),
-      advancedSearch: jest.fn(),
       getFeaturedProducts: jest.fn(),
       getSellerProducts: jest.fn(),
       getMyProducts: jest.fn(),
@@ -90,7 +75,6 @@ describe('ProductsController', () => {
       getFavoriteCount: jest.fn(),
       clearAllFavorites: jest.fn(),
       remove: jest.fn(),
-      findNearby: jest.fn(),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -177,14 +161,6 @@ describe('ProductsController', () => {
       );
     },
   );
-
-  it('search delegates to advancedSearch', async () => {
-    const dto: ProductSearchDto = { query: 'keyboard', page: 1, limit: 10 };
-
-    await controller.search(dto);
-
-    expect(productsService.advancedSearch).toHaveBeenCalledWith(dto);
-  });
 
   it('getFeatured parses limit and delegates', async () => {
     await controller.getFeatured('8');
@@ -358,24 +334,6 @@ describe('ProductsController', () => {
     expect(productsService.clearAllFavorites).toHaveBeenCalledWith('user-1');
   });
 
-  it('getNearbyProducts parses coordinates and delegates to findNearby', async () => {
-    await controller.getNearbyProducts('13.7', '100.5', '10', '15');
-
-    expect(productsService.findNearby).toHaveBeenCalledWith(
-      13.7,
-      100.5,
-      10,
-      15,
-    );
-  });
-
-  it('getNearbyProducts rejects missing or invalid coordinates', async () => {
-    await expect(
-      controller.getNearbyProducts('not-a-number', '100.5'),
-    ).rejects.toThrow(BadRequestException);
-    expect(productsService.findNearby).not.toHaveBeenCalled();
-  });
-
   it('remove delegates with product id and current user id', async () => {
     const req = { user: { id: 'seller-1' } as User };
 
@@ -429,5 +387,26 @@ describe('UpdateProductDto', () => {
     await expect(
       validate({ removeImageIds: 'not-an-id' }),
     ).rejects.toBeInstanceOf(BadRequestException);
+  });
+  // Multipart sends the specs as a JSON string
+  it('parses specs sent as JSON', async () => {
+    await expect(
+      validate({ attributes: '{"Model":"iPhone 13","Year bought":"2023"}' }),
+    ).resolves.toMatchObject({
+      attributes: { Model: 'iPhone 13', 'Year bought': '2023' },
+    });
+  });
+
+  it('rejects specs whose values are not text', async () => {
+    await expect(
+      validate({ attributes: '{"Model":{"name":"iPhone"}}' }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('drops the removed listing fields', async () => {
+    const dto = await validate({ latitude: '13.7', modelUrl: 'https://x' });
+
+    expect(dto).not.toHaveProperty('latitude');
+    expect(dto).not.toHaveProperty('modelUrl');
   });
 });

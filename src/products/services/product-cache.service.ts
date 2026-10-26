@@ -1,7 +1,6 @@
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cache } from 'cache-manager';
-import { ProductSearchDto } from '../dto/product-search.dto';
 import { Product } from '../entities/product.entity';
 import { ProductListResponse } from '../interfaces/product-filter.interface';
 
@@ -16,8 +15,8 @@ export class ProductCacheService {
   private readonly logger = new Logger(ProductCacheService.name);
 
   // Every key carries the generation of its prefix (and of ALL_SCOPE).
-  // Lists that can't be found by key, such as featured pages and search
-  // results, are invalidated by bumping the generation: their old entries
+  // Lists that can't be found by key, such as featured and category pages,
+  // are invalidated by bumping the generation: their old entries
   // become unreachable and the bounded store ages them out. This replaces a
   // registry of every key ever written, which only grew. It holds one entry
   // per prefix. Generations live in this process, like the in-memory store;
@@ -29,22 +28,18 @@ export class ProductCacheService {
   private readonly CACHE_TTL = {
     FEATURED_PRODUCTS: 5 * 60 * 1000,
     PRODUCT_DETAILS: 10 * 60 * 1000,
-    SEARCH_RESULTS: 3 * 60 * 1000,
     CATEGORY_PRODUCTS: 4 * 60 * 1000,
     SELLER_PRODUCTS: 2 * 60 * 1000,
     STATISTICS: 10 * 60 * 1000,
-    POPULAR_SEARCHES: 60 * 60 * 1000,
   };
 
   // Cache key prefixes
   private readonly CACHE_KEYS = {
     FEATURED: 'products:featured',
     PRODUCT: 'product',
-    SEARCH: 'search',
     CATEGORY: 'category',
     SELLER: 'seller',
     STATS: 'stats',
-    POPULAR_SEARCHES: 'popular_searches',
   };
 
   constructor(@Inject(CACHE_MANAGER) private cacheManager: Cache) {}
@@ -94,35 +89,6 @@ export class ProductCacheService {
     const cached = await this.cacheManager.get<Product>(key);
     if (cached) {
       this.logger.debug(`Cache hit for product: ${key}`);
-    }
-    return cached || null;
-  }
-
-  /**
-   * Cache search results
-   */
-  async cacheSearchResults(
-    searchDto: ProductSearchDto,
-    results: ProductListResponse,
-  ): Promise<void> {
-    const key = this.generateSearchKey(searchDto);
-    await this.cacheManager.set(key, results, this.CACHE_TTL.SEARCH_RESULTS);
-    this.logger.debug(`Cached search results: ${key}`);
-
-    // Track popular searches
-    await this.trackPopularSearch(searchDto);
-  }
-
-  /**
-   * Get cached search results
-   */
-  async getCachedSearchResults(
-    searchDto: ProductSearchDto,
-  ): Promise<ProductListResponse | null> {
-    const key = this.generateSearchKey(searchDto);
-    const cached = await this.cacheManager.get<ProductListResponse>(key);
-    if (cached) {
-      this.logger.debug(`Cache hit for search: ${key}`);
     }
     return cached || null;
   }
@@ -233,10 +199,8 @@ export class ProductCacheService {
     sellerId?: string,
     categoryId?: string,
   ): Promise<void> {
-    // Any change can move a listing into or out of the featured list and
-    // search results
+    // Any change can move a listing into or out of the featured list
     this.bumpGeneration(this.CACHE_KEYS.FEATURED);
-    this.bumpGeneration(this.CACHE_KEYS.SEARCH);
     if (categoryId) {
       // Category pages share one generation: an edit can move a listing to
       // another category, and only the old one is passed in
@@ -272,25 +236,6 @@ export class ProductCacheService {
     this.bumpGeneration(ProductCacheService.ALL_SCOPE);
     this.logger.log('Invalidated all product cache');
     return Promise.resolve();
-  }
-
-  /**
-   * Get popular search terms
-   */
-  async getPopularSearches(
-    limit: number = 10,
-  ): Promise<Array<{ term: string; count: number }>> {
-    const key = this.CACHE_KEYS.POPULAR_SEARCHES;
-    const cached = await this.cacheManager.get<Record<string, number>>(key);
-
-    if (!cached) {
-      return [];
-    }
-
-    return Object.entries(cached)
-      .sort(([, a], [, b]) => b - a)
-      .slice(0, limit)
-      .map(([term, count]) => ({ term, count }));
   }
 
   /**
@@ -336,55 +281,6 @@ export class ProductCacheService {
     } catch (error) {
       this.logger.error('Cache warm-up failed:', error);
       return Promise.resolve();
-    }
-  }
-
-  /**
-   * Generate cache key for search results
-   */
-  private generateSearchKey(searchDto: ProductSearchDto): string {
-    // Create a deterministic key from search parameters
-    const params = {
-      query: searchDto.query || '',
-      categoryIds: searchDto.categoryIds?.sort() || [],
-      conditions: searchDto.conditions?.sort() || [],
-      minPrice: searchDto.minPrice || 0,
-      maxPrice: searchDto.maxPrice || 999999,
-      location: searchDto.location || '',
-      brand: searchDto.brand || '',
-      hasWarranty: searchDto.hasWarranty || false,
-      isNegotiable: searchDto.isNegotiable || false,
-      page: searchDto.page || 1,
-      limit: searchDto.limit || 20,
-      sortBy: searchDto.sortBy || 'createdAt',
-      sortOrder: searchDto.sortOrder || 'DESC',
-    };
-
-    const keyData = Buffer.from(JSON.stringify(params)).toString('base64');
-    return this.buildKey(this.CACHE_KEYS.SEARCH, keyData);
-  }
-
-  /**
-   * Track popular search terms
-   */
-  private async trackPopularSearch(searchDto: ProductSearchDto): Promise<void> {
-    if (!searchDto.query) return;
-
-    try {
-      const key = this.CACHE_KEYS.POPULAR_SEARCHES;
-      const existing =
-        (await this.cacheManager.get<Record<string, number>>(key)) || {};
-
-      const searchTerm = searchDto.query.toLowerCase().trim();
-      existing[searchTerm] = (existing[searchTerm] || 0) + 1;
-
-      await this.cacheManager.set(
-        key,
-        existing,
-        this.CACHE_TTL.POPULAR_SEARCHES,
-      );
-    } catch (error) {
-      this.logger.warn('Failed to track popular search:', error);
     }
   }
 

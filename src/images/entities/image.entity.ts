@@ -3,23 +3,16 @@ import {
   CreateDateColumn,
   Entity,
   Index,
+  ManyToOne,
   PrimaryGeneratedColumn,
   UpdateDateColumn,
-  ManyToOne,
 } from 'typeorm';
-
-export enum ImageType {
-  PRODUCT = 'product',
-  PROFILE = 'profile',
-  CATEGORY = 'category',
-  BANNER = 'banner',
-  OTHER = 'other',
-}
-
 import { Product } from '../../products/entities/product.entity';
 
+// A product photo hosted on Cloudinary. Images only ever belong to a
+// product, so they hang off it directly and go with it on delete.
 @Entity()
-@Index(['entityType', 'entityId']) // Every image lookup is by owning entity
+@Index(['productId'])
 export class Image {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -27,48 +20,24 @@ export class Image {
   @Column()
   url: string;
 
+  // Cloudinary's id for the file, needed to delete it there
   @Column({ nullable: true })
-  publicId: string; // Cloudinary public ID for resource management
+  publicId: string;
 
-  @Column({ nullable: true })
-  alt: string;
-
+  // The cover photo: shown on cards, and the one listing grids load
   @Column({ default: false })
-  isMain: boolean; // Whether this is the main/primary image
+  isMain: boolean;
 
   @Column({ default: 0 })
   order: number;
 
-  @Column({ nullable: true })
-  width: number;
-
-  @Column({ nullable: true })
-  height: number;
-
-  @Column({ nullable: true })
-  format: string; // jpg, png, webp, etc.
-
-  @Column({
-    type: 'enum',
-    enum: ImageType,
-    default: ImageType.OTHER,
-  })
-  type: ImageType;
-
-  @Column({ nullable: true })
-  entityId: string; // ID of the related entity (product, user, category, etc.)
-
-  @Column({ nullable: true })
-  entityType: string; // Type of the related entity (product, user, category, etc.)
-
   @ManyToOne(() => Product, (product) => product.images, {
     onDelete: 'CASCADE',
-    nullable: true,
   })
   product: Product;
 
-  @Column({ nullable: true })
-  productId: string | null;
+  @Column()
+  productId: string;
 
   @CreateDateColumn()
   createdAt: Date;

@@ -7,13 +7,11 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Image, ImageType } from 'src/images/entities/image.entity';
 import { Brackets, EntityManager, In, Repository } from 'typeorm';
 import { CategoryService } from '../category/category.service';
 import { ImagesService } from '../images/images.service';
 import { CreateProductDto } from './dto/create-product.dto';
 import { ProductQueryDto } from './dto/product-query.dto';
-import { ProductSearchDto } from './dto/product-search.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { User, UserRole } from '../users/entities/user/user.entity';
 import { Product, ProductStatus } from './entities/product.entity';
@@ -32,8 +30,8 @@ import {
 } from './services/product-cache.service';
 
 // Listings anyone can open or see on a seller's page. Reserved and sold ones
-// stay reachable so shared links and order history keep working; hidden,
-// pending-review and expired listings exist only for their seller and admins.
+// stay reachable so shared links and order history keep working; hidden
+// listings exist only for their seller and admins.
 const PUBLIC_PRODUCT_STATUSES: readonly ProductStatus[] = [
   ProductStatus.ACTIVE,
   ProductStatus.RESERVED,
@@ -126,11 +124,7 @@ export class ProductsService {
     // Handle image uploads if files are provided
     if (files && files.length > 0) {
       try {
-        await this.imageService.addMultipleImages(files, {
-          type: ImageType.PRODUCT,
-          entityId: savedProduct.id,
-          entityType: 'product',
-        });
+        await this.imageService.addProductImages(savedProduct.id, files);
         console.log(
           `Uploaded ${files.length} images for product ${savedProduct.id}`,
         );
@@ -173,7 +167,9 @@ export class ProductsService {
     const skip = (page - 1) * limit;
     const query = this.productRepository
       .createQueryBuilder('product')
-      .leftJoinAndSelect('product.seller', 'seller')
+      // Only what a card shows of the seller, not their whole row
+      .leftJoin('product.seller', 'seller')
+      .addSelect(['seller.id', 'seller.name', 'seller.avatarUrl'])
       .leftJoinAndSelect('product.category', 'category')
       .where('product.status = :status', { status })
       .andWhere('product.quantity > 0');
@@ -262,19 +258,10 @@ export class ProductsService {
     const [rawProducts, total] = await query.getManyAndCount();
     const products = this.sanitizeSellers(rawProducts);
 
-    // Optionally include images
+    // A card shows one photo, so a list carries only each cover
     let productsWithImages: ProductWithImages[] = products;
     if (includeImages && products.length) {
-      const productIds = products.map((product) => product.id);
-      const imagesByProductId = await this.imageService.findByEntities(
-        productIds,
-        'product',
-      );
-
-      productsWithImages = products.map((product) => ({
-        ...product,
-        images: imagesByProductId.get(product.id) || [],
-      }));
+      productsWithImages = await this.withCovers(products);
     }
     // Decorate with favorite status if userId is provided
     if (userId && !favorited) {
@@ -311,7 +298,7 @@ export class ProductsService {
     }
 
     // Get product images
-    const images = await this.imageService.findByEntity(id, 'product');
+    const images = await this.imageService.findByProduct(id);
     const productWithImages: ProductWithImages = {
       ...product,
       seller: this.toPublicSeller(product.seller) as Product['seller'],
@@ -351,7 +338,7 @@ export class ProductsService {
       throw new NotFoundException(`Product with ID ${id} not found`);
     }
 
-    const images = await this.imageService.findByEntity(id, 'product');
+    const images = await this.imageService.findByProduct(id);
     return {
       ...product,
       seller: this.toPublicSeller(product.seller) as Product['seller'],
@@ -377,7 +364,7 @@ export class ProductsService {
       throw new NotFoundException(`Product with ID ${id} not found`);
     }
 
-    const images = await this.imageService.findByEntity(id, 'product');
+    const images = await this.imageService.findByProduct(id);
     const productWithImages: ProductWithImages = {
       ...product,
       seller: this.toPublicSeller(product.seller) as Product['seller'],
@@ -400,17 +387,11 @@ export class ProductsService {
   ): Promise<FavoriteResult> {
     const product = await this.productRepository.findOne({
       where: { id: productId },
-      select: ['id', 'sellerId', 'status', 'isAvailable'],
+      select: ['id', 'sellerId', 'status'],
     });
 
     if (!product || !this.canView(product, { id: userId })) {
       throw new NotFoundException(`Product with ID ${productId} not found`);
-    }
-
-    if (!product.isAvailable) {
-      throw new BadRequestException(
-        `Product with ID ${productId} is not available`,
-      );
     }
 
     // One transaction, so the row and the counter never disagree
@@ -674,10 +655,7 @@ export class ProductsService {
     files: Express.Multer.File[],
     removeImageIds: string[],
   ): Promise<void> {
-    const currentImages = await this.imageService.findByEntity(
-      productId,
-      'product',
-    );
+    const currentImages = await this.imageService.findByProduct(productId);
     const currentIds = new Set(currentImages.map((image) => image.id));
     const toRemove = [...new Set(removeImageIds)];
     if (toRemove.some((imageId) => !currentIds.has(imageId))) {
@@ -690,11 +668,7 @@ export class ProductsService {
     // photos than it had
     if (files.length > 0) {
       try {
-        await this.imageService.addMultipleImages(files, {
-          type: ImageType.PRODUCT,
-          entityId: productId,
-          entityType: 'product',
-        });
+        await this.imageService.addProductImages(productId, files);
       } catch (error) {
         console.error('Error adding images:', error);
         throw new BadRequestException('Failed to update product images');
@@ -713,14 +687,11 @@ export class ProductsService {
     }
 
     // Deleting the main photo leaves none, so promote the first remaining
-    // one (findByEntity orders by isMain, then order)
-    const remaining = await this.imageService.findByEntity(
-      productId,
-      'product',
-    );
+    // one (findByProduct orders by isMain, then order)
+    const remaining = await this.imageService.findByProduct(productId);
     if (remaining.length > 0 && !remaining.some((image) => image.isMain)) {
       try {
-        await this.imageService.update(remaining[0].id, { isMain: true });
+        await this.imageService.setCover(remaining[0].id);
       } catch (error) {
         console.error('Failed to set main image:', error);
       }
@@ -745,7 +716,7 @@ export class ProductsService {
     // succeed once the product has been ordered.
     //
     // This check must come before the images are touched: the database used
-    // to reject the delete *after* removeByEntity had already destroyed them
+    // to reject the delete *after* the images were already destroyed
     // in Cloudinary, leaving the seller with a 500, an intact product and no
     // images to restore.
     const orderedCount = await this.transactionItemRepository.count({
@@ -759,7 +730,7 @@ export class ProductsService {
     }
 
     // Delete all associated images from Cloudinary and database
-    await this.imageService.removeByEntity(id, 'product');
+    await this.imageService.removeByProduct(id);
 
     // Delete the product from database
     await this.productRepository.delete(id);
@@ -848,15 +819,7 @@ export class ProductsService {
       order: { createdAt: 'DESC' },
     });
 
-    // Batch-fetch images to avoid one query per product
-    const imagesByProductId = await this.imageService.findByEntities(
-      products.map((product) => product.id),
-      'product',
-    );
-    const productsWithImages: ProductWithImages[] = products.map((product) => ({
-      ...product,
-      images: imagesByProductId.get(product.id) || [],
-    }));
+    const productsWithImages = await this.withCovers(products);
     // Cache the results
     await this.cacheService.cacheSellerProducts(
       sellerId,
@@ -867,173 +830,16 @@ export class ProductsService {
     return productsWithImages;
   }
 
-  // Get only main/primary image for a product (for thumbnails)
-  async getProductMainImage(productId: string): Promise<Image | null> {
-    const images = await this.imageService.findByEntity(productId, 'product');
-    return images.find((img) => img.isMain) || images[0] || null;
-  }
-
-  // Get products with only main images (optimized for listings)
-  async findAllWithMainImages(
-    options?: ProductFilterOptions,
-  ): Promise<ProductListResponse> {
-    const result = await this.findAll(options);
-
-    const productsWithMainImages = await Promise.all(
-      result.products.map(async (product) => {
-        const mainImage = await this.getProductMainImage(product.id);
-        return { ...product, images: mainImage ? [mainImage] : [] };
-      }),
+  // Attaches each product's cover as its only image, in one query
+  private async withCovers<T extends Product>(
+    products: T[],
+  ): Promise<Array<T & ProductWithImages>> {
+    const covers = await this.imageService.findCoversByProducts(
+      products.map((product) => product.id),
     );
-
-    return {
-      ...result,
-      products: productsWithMainImages,
-    };
-  }
-
-  // Find active products within radiusKm of a point, nearest first
-  async findNearby(
-    latitude: number,
-    longitude: number,
-    radiusKm: number = 10,
-    limit: number = 20,
-  ): Promise<ProductWithImages[]> {
-    // Haversine distance in km; least/greatest clamp acos input against
-    // floating-point drift outside [-1, 1]
-    const distanceExpr = `6371 * acos(least(1, greatest(-1,
-      cos(radians(:lat)) * cos(radians(product.latitude)) *
-      cos(radians(product.longitude) - radians(:lng)) +
-      sin(radians(:lat)) * sin(radians(product.latitude)))))`;
-
-    const products = await this.productRepository
-      .createQueryBuilder('product')
-      .leftJoinAndSelect('product.seller', 'seller')
-      .leftJoinAndSelect('product.category', 'category')
-      .addSelect(distanceExpr, 'distance')
-      .where('product.status = :status', { status: ProductStatus.ACTIVE })
-      .andWhere('product.latitude IS NOT NULL')
-      .andWhere('product.longitude IS NOT NULL')
-      .andWhere(`${distanceExpr} <= :radiusKm`)
-      .orderBy('distance', 'ASC')
-      .take(limit)
-      .setParameters({ lat: latitude, lng: longitude, radiusKm })
-      .getMany();
-
-    const sanitized = this.sanitizeSellers(products);
-    const imagesByProductId = await this.imageService.findByEntities(
-      sanitized.map((product) => product.id),
-      'product',
-    );
-    return sanitized.map((product) => ({
-      ...product,
-      images: imagesByProductId.get(product.id) || [],
-    }));
-  }
-
-  // Advanced search with multiple filters
-  async advancedSearch(
-    searchDto: ProductSearchDto,
-  ): Promise<ProductListResponse> {
-    const queryBuilder = this.productRepository
-      .createQueryBuilder('product')
-      .leftJoinAndSelect('product.seller', 'seller')
-      .leftJoinAndSelect('product.category', 'category')
-      .where('product.status = :status', { status: ProductStatus.ACTIVE });
-
-    // Text search
-    if (searchDto.query) {
-      queryBuilder.andWhere(
-        '(product.title ILIKE :query OR product.description ILIKE :query)',
-        { query: `%${searchDto.query}%` },
-      );
-    }
-
-    // Category filter
-    if (searchDto.categoryIds && searchDto.categoryIds.length > 0) {
-      queryBuilder.andWhere('product.categoryId IN (:...categoryIds)', {
-        categoryIds: searchDto.categoryIds,
-      });
-    }
-
-    // Condition filter
-    if (searchDto.conditions && searchDto.conditions.length > 0) {
-      queryBuilder.andWhere('product.condition IN (:...conditions)', {
-        conditions: searchDto.conditions,
-      });
-    }
-
-    // Price range
-    if (searchDto.minPrice !== undefined) {
-      queryBuilder.andWhere('product.price >= :minPrice', {
-        minPrice: searchDto.minPrice,
-      });
-    }
-    if (searchDto.maxPrice !== undefined) {
-      queryBuilder.andWhere('product.price <= :maxPrice', {
-        maxPrice: searchDto.maxPrice,
-      });
-    }
-
-    // Location-based search
-    if (searchDto.location) {
-      queryBuilder.andWhere('product.location ILIKE :location', {
-        location: `%${searchDto.location}%`,
-      });
-    }
-
-    // Brand filter
-    if (searchDto.brand) {
-      queryBuilder.andWhere('product.brand ILIKE :brand', {
-        brand: `%${searchDto.brand}%`,
-      });
-    }
-
-    // Warranty filter
-    if (searchDto.hasWarranty !== undefined) {
-      queryBuilder.andWhere('product.hasWarranty = :hasWarranty', {
-        hasWarranty: searchDto.hasWarranty,
-      });
-    }
-
-    // Negotiable filter
-    if (searchDto.isNegotiable !== undefined) {
-      queryBuilder.andWhere('product.isNegotiable = :isNegotiable', {
-        isNegotiable: searchDto.isNegotiable,
-      });
-    }
-
-    // Year range
-    if (searchDto.minYear) {
-      queryBuilder.andWhere('product.yearOfPurchase >= :minYear', {
-        minYear: searchDto.minYear,
-      });
-    }
-    if (searchDto.maxYear) {
-      queryBuilder.andWhere('product.yearOfPurchase <= :maxYear', {
-        maxYear: searchDto.maxYear,
-      });
-    }
-
-    // Sorting
-    const sortBy = searchDto.sortBy || 'createdAt';
-    const sortOrder = searchDto.sortOrder || 'DESC';
-    queryBuilder.orderBy(`product.${sortBy}`, sortOrder);
-
-    // Pagination
-    const page = searchDto.page || 1;
-    const limit = searchDto.limit || 20;
-    const skip = (page - 1) * limit;
-
-    queryBuilder.skip(skip).take(limit);
-
-    const [products, total] = await queryBuilder.getManyAndCount();
-
-    return {
-      products: this.sanitizeSellers(products),
-      total,
-      page,
-      totalPages: Math.ceil(total / limit),
-    };
+    return products.map((product) => {
+      const cover = covers.get(product.id);
+      return { ...product, images: cover ? [cover] : [] };
+    });
   }
 }
