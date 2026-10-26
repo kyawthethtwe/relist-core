@@ -5,8 +5,6 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { ImageType } from '../images/entities/image.entity';
-import { ImagesService } from '../images/images.service';
 import { Product } from '../products/entities/product.entity';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
@@ -20,57 +18,23 @@ export class CategoryService {
     // Read-only: deleting a category has to know whether listings use it
     @InjectRepository(Product)
     private readonly productRepository: Repository<Product>,
-    private readonly imagesService: ImagesService,
   ) {}
 
-  // create a new category with optional image
-  async create(
-    createCategoryDto: CreateCategoryDto,
-    imageFile?: Express.Multer.File,
-  ): Promise<Category> {
+  // Categories have no image: the frontend picks each one's icon by slug
+  async create(createCategoryDto: CreateCategoryDto): Promise<Category> {
     const slug = await this.generateUniqueSlug(createCategoryDto.name);
 
-    // Create and save the category first
     const category = this.categoryRepository.create({
       ...createCategoryDto,
       slug,
     });
-    const savedCategory = await this.categoryRepository.save(category);
-
-    // If image is provided, upload it
-    if (imageFile) {
-      try {
-        await this.imagesService.create(imageFile, {
-          type: ImageType.CATEGORY,
-          entityId: savedCategory.id,
-          entityType: 'category',
-          isMain: true, // First image is always main
-        });
-      } catch (error) {
-        // Log error but don't fail category creation
-        console.error('Failed to upload category image:', error);
-        // Optionally, you could throw an error here if image upload is critical
-      }
-    }
-
-    return savedCategory;
+    return this.categoryRepository.save(category);
   }
 
   // find all categories
   async findAll(): Promise<Category[]> {
     const categories = await this.categoryRepository.find();
-    const normalizedCategories = await Promise.all(
-      categories.map((category) => this.ensureSlug(category)),
-    );
-    // Batch-fetch images to avoid one query per category
-    const imagesByCategoryId = await this.imagesService.findByEntities(
-      normalizedCategories.map((category) => category.id),
-      'category',
-    );
-    return normalizedCategories.map((category) => ({
-      ...category,
-      images: imagesByCategoryId.get(category.id) || [],
-    }));
+    return Promise.all(categories.map((category) => this.ensureSlug(category)));
   }
 
   // find a category by ID or slug. Its products are not loaded: that was
@@ -130,44 +94,7 @@ export class CategoryService {
     }
 
     await this.categoryRepository.remove(category);
-    await this.imagesService.removeByEntity(category.id, 'category');
     return `Category has been deleted successfully`;
-  }
-
-  // Upload a single image for a category
-  // async uploadImage(
-  //   categoryId: string,
-  //   file: Express.Multer.File,
-  //   isMain: boolean = false,
-  // ) {
-  //   if (!file) {
-  //     throw new NotFoundException('No file uploaded');
-  //   }
-  //   const category = await this.findOne(categoryId);
-
-  //   return this.imagesService.create(file, {
-  //     type: ImageType.CATEGORY,
-  //     entityId: category.id,
-  //     entityType: 'category',
-  //     isMain,
-  //   });
-  // }
-
-  // Upload multiple images for a category
-  // async uploadMultipleImages(categoryId: string, files: Express.Multer.File[]) {
-  //   const category = await this.findOne(categoryId);
-
-  //   return this.imagesService.addMultipleImages(files, {
-  //     type: ImageType.CATEGORY,
-  //     entityId: category.id,
-  //     entityType: 'category',
-  //   });
-  // }
-
-  // Get all images for a category
-  async getImages(categoryId: string) {
-    const category = await this.findOne(categoryId);
-    return this.imagesService.findByEntity(category.id, 'category');
   }
 
   private toSlug(value: string): string {
@@ -225,22 +152,4 @@ export class CategoryService {
       value,
     );
   }
-
-  // Delete an image from a category
-  // async deleteImage(categoryId: string, imageId: string) {
-  //   const category = await this.findOne(categoryId);
-  //   const images = await this.imagesService.findByEntity(
-  //     category.id,
-  //     'category',
-  //   );
-
-  //   const image = images.find((img) => img.id === imageId);
-  //   if (!image) {
-  //     throw new NotFoundException(
-  //       `Image with ID "${imageId}" not found for this category`,
-  //     );
-  //   }
-
-  //   return this.imagesService.remove(imageId);
-  // }
 }

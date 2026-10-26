@@ -16,11 +16,9 @@ export class Category {
   @Column()
   name: string;
 
+  // URL key, and what the frontend picks the category's icon by
   @Column({ unique: true })
   slug: string;
-
-  @Column({ nullable: true })
-  description: string;
 
   @OneToMany(() => Product, (product) => product.category)
   products: Product[];

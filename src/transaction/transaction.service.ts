@@ -217,12 +217,10 @@ export class TransactionService {
       // 3. Check product availability and stock. Only ACTIVE listings are for
       // sale: the catalogue hides every other status, but a cart or a direct
       // product link can still point at one the seller has since marked sold
-      // or hidden — and markAsSold leaves quantity and isAvailable untouched.
+      // or hidden — and markAsSold leaves quantity untouched.
       const unavailableProducts = products.filter(
         (product) =>
-          product.status !== ProductStatus.ACTIVE ||
-          !product.isAvailable ||
-          product.quantity === 0,
+          product.status !== ProductStatus.ACTIVE || product.quantity === 0,
       );
       this.logger.log(
         'Unavailable products: ' +

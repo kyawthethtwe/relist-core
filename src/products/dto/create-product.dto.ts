@@ -1,16 +1,13 @@
 import { BadRequestException } from '@nestjs/common';
 import { Transform } from 'class-transformer';
 import {
-  IsBoolean,
-  IsDateString,
   IsEnum,
   IsNumber,
   IsObject,
   IsOptional,
   IsString,
-  IsUrl,
-  Max,
   Min,
+  ValidateBy,
 } from 'class-validator';
 import { ProductCondition, ProductStatus } from '../entities/product.entity';
 
@@ -33,8 +30,9 @@ export class CreateProductDto {
   @IsEnum(ProductStatus)
   status?: ProductStatus;
 
-  // Arrives as a JSON string from multipart forms; parse it so the jsonb
-  // column stores an object instead of a double-encoded string
+  // The listing's specs (Model, Year bought, Size...). Arrives as a JSON
+  // string from multipart forms; parse it so the jsonb column stores an
+  // object instead of a double-encoded string
   @IsOptional()
   @Transform(({ value }): unknown => {
     if (typeof value !== 'string') return value;
@@ -45,29 +43,22 @@ export class CreateProductDto {
     }
   })
   @IsObject()
-  attributes?: Record<string, any>;
+  @ValidateBy({
+    name: 'isSpecs',
+    validator: {
+      validate: (value: unknown) =>
+        Object.values(value as object).every((v) => typeof v === 'string'),
+      defaultMessage: () => 'attributes must map each spec name to text',
+    },
+  })
+  attributes?: Record<string, string>;
 
   @IsOptional()
   @IsString()
   location?: string;
 
-  @IsOptional()
-  @Transform(({ value }) => parseFloat(String(value)) || undefined)
-  @IsNumber()
-  latitude?: number;
-
-  @IsOptional()
-  @Transform(({ value }) => parseFloat(String(value)) || undefined)
-  @IsNumber()
-  longitude?: number;
-
   @IsString()
   categoryId: string;
-
-  @IsOptional()
-  @Transform(({ value }) => value === 'true' || value === true)
-  @IsBoolean()
-  isNegotiable?: boolean;
 
   @IsOptional()
   @Transform(({ value }) => parseInt(String(value), 10) || undefined)
@@ -81,44 +72,8 @@ export class CreateProductDto {
   @Min(0)
   originalPrice?: number;
 
+  // Matched by search, so it's a field rather than one of the specs
   @IsOptional()
   @IsString()
   brand?: string;
-
-  @IsOptional()
-  @IsString()
-  model?: string;
-
-  @IsOptional()
-  @Transform(({ value }) => parseInt(String(value), 10) || undefined)
-  @IsNumber()
-  @Min(1900)
-  @Max(new Date().getFullYear())
-  yearOfPurchase?: number;
-
-  @IsOptional()
-  @Transform(({ value }) => value === 'true' || value === true)
-  @IsBoolean()
-  hasWarranty?: boolean;
-
-  @IsOptional()
-  @IsDateString()
-  warrantyExpiration?: Date;
-
-  @IsOptional()
-  @IsString()
-  reasonForSelling?: string;
-
-  @IsOptional()
-  @Transform(({ value }) => value === 'true' || value === true)
-  @IsBoolean()
-  isUrgentSale?: boolean;
-
-  @IsOptional()
-  @IsDateString()
-  availableUntil?: Date;
-
-  @IsOptional()
-  @IsUrl({ require_tld: false })
-  modelUrl?: string;
 }
