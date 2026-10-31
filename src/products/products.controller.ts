@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -28,8 +27,10 @@ import { Request } from 'express';
 import { OptionalJwtAuthGuard } from 'src/auth/guards/optional-jwt-auth.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CreateProductDto } from './dto/create-product.dto';
-import { ProductQueryDto } from './dto/product-query.dto';
-import { ProductSearchDto } from './dto/product-search.dto';
+import {
+  ProductFacetsQueryDto,
+  ProductQueryDto,
+} from './dto/product-query.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { ProductStatus } from './entities/product.entity';
 import { ProductsService } from './products.service';
@@ -97,16 +98,16 @@ export class ProductsController {
     return this.productsService.findAll(options);
   }
 
-  // Advanced search for products
+  // Counts and price bounds for the listings page's filter panel
   @Public()
-  @Get('search')
-  @ApiOperation({ summary: 'Advanced search for products' })
+  @Get('facets')
+  @ApiOperation({ summary: 'Get filter counts and price bounds' })
   @ApiResponse({
     status: 200,
-    description: 'Search results retrieved successfully',
+    description: 'Facets retrieved successfully',
   })
-  async search(@Query(ValidationPipe) searchDto: ProductSearchDto) {
-    return this.productsService.advancedSearch(searchDto);
+  async getFacets(@Query(ValidationPipe) queryDto: ProductFacetsQueryDto) {
+    return this.productsService.getFacets(queryDto);
   }
 
   // Get featured products
@@ -205,39 +206,6 @@ export class ProductsController {
   @ApiResponse({ status: 404, description: 'Seller not found' })
   async getSellerProducts(@Param('sellerId', ParseUUIDPipe) sellerId: string) {
     return this.productsService.getSellerProducts(sellerId);
-  }
-
-  @Public()
-  @Get('nearby')
-  @ApiOperation({ summary: 'Get nearby products based on location' })
-  @ApiResponse({
-    status: 200,
-    description: 'Nearby products retrieved successfully',
-  })
-  async getNearbyProducts(
-    @Query('latitude') latitude: string,
-    @Query('longitude') longitude: string,
-    @Query('radius') radius: string = '10', // Default 10km radius
-    @Query('limit') limit: string = '20',
-  ) {
-    const lat = parseFloat(latitude);
-    const lng = parseFloat(longitude);
-    if (
-      !Number.isFinite(lat) ||
-      !Number.isFinite(lng) ||
-      lat < -90 ||
-      lat > 90 ||
-      lng < -180 ||
-      lng > 180
-    ) {
-      throw new BadRequestException(
-        'latitude and longitude must be valid coordinates',
-      );
-    }
-
-    const radiusKm = Math.min(Math.max(parseFloat(radius) || 10, 1), 500);
-    const take = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 100);
-    return this.productsService.findNearby(lat, lng, radiusKm, take);
   }
 
   @Public()

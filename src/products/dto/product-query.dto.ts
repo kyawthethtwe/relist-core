@@ -1,4 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
+import { PickType } from '@nestjs/mapped-types';
 import { Transform } from 'class-transformer';
 import {
   IsBoolean,
@@ -11,6 +12,13 @@ import {
   IsUUID,
 } from 'class-validator';
 import { ProductCondition } from '../entities/product.entity';
+
+// A list arrives comma-separated or as a repeated parameter
+const toList = ({ value }: { value: unknown }) =>
+  String(value)
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
 
 export class ProductQueryDto {
   @IsOptional()
@@ -35,12 +43,14 @@ export class ProductQueryDto {
   categoryId?: string;
 
   @IsOptional()
-  @IsString()
-  categorySlug?: string;
+  @Transform(toList)
+  @IsString({ each: true })
+  categorySlug?: string[];
 
   @IsOptional()
-  @IsEnum(ProductCondition)
-  condition?: ProductCondition;
+  @Transform(toList)
+  @IsEnum(ProductCondition, { each: true })
+  condition?: ProductCondition[];
 
   @IsOptional()
   @Transform(({ value }) => parseFloat(String(value)))
@@ -94,3 +104,12 @@ export class ProductQueryDto {
   })
   includeImages?: boolean = true;
 }
+
+// The filters the listings page offers, which its facet counts follow
+export class ProductFacetsQueryDto extends PickType(ProductQueryDto, [
+  'search',
+  'categorySlug',
+  'condition',
+  'minPrice',
+  'maxPrice',
+] as const) {}

@@ -3,7 +3,7 @@ import * as bcrypt from 'bcrypt';
 import { v2 as cloudinary } from 'cloudinary';
 import dataSource from '../../data-source';
 import { Category } from '../category/entities/category.entity';
-import { Image, ImageType } from '../images/entities/image.entity';
+import { Image } from '../images/entities/image.entity';
 import {
   Product,
   ProductCondition,
@@ -29,7 +29,6 @@ type SeedUser = {
 type SeedCategory = {
   name: string;
   slug: string;
-  description: string;
 };
 
 type SeedProduct = {
@@ -40,10 +39,11 @@ type SeedProduct = {
   quantity: number;
   categorySlug: string;
   sellerEmail: string;
-  isNegotiable: boolean;
   brand: string;
+  // Stored as the listing's "Model" and "Year bought" specs
   model?: string;
   yearOfPurchase?: number;
+  // Appended to the description, as the slim-catalog migration did
   reasonForSelling: string;
   imageUrls: string[];
 };
@@ -51,9 +51,6 @@ type SeedProduct = {
 type UploadedImageInfo = {
   url: string;
   publicId?: string;
-  width?: number;
-  height?: number;
-  format?: string;
 };
 
 const seedUsers: SeedUser[] = [
@@ -133,32 +130,26 @@ const seedCategories: SeedCategory[] = [
   {
     name: 'Electronics',
     slug: 'electronics',
-    description: 'Phones, tablets, laptops, and gadgets.',
   },
   {
     name: 'Fashion',
     slug: 'fashion',
-    description: 'Clothing, shoes, and accessories.',
   },
   {
     name: 'Home & Living',
     slug: 'home-living',
-    description: 'Furniture and home essentials.',
   },
   {
     name: 'Sports',
     slug: 'sports',
-    description: 'Sports and outdoor equipment.',
   },
   {
     name: 'Books',
     slug: 'books',
-    description: 'Books, magazines, and study materials.',
   },
   {
     name: 'Collectibles',
     slug: 'collectibles',
-    description: 'Rare and collectible items.',
   },
 ];
 
@@ -172,7 +163,6 @@ const seedProducts: SeedProduct[] = [
     quantity: 2,
     categorySlug: 'electronics',
     sellerEmail: 'seller1@revibe.dev',
-    isNegotiable: true,
     brand: 'Apple',
     model: 'iPhone 13',
     yearOfPurchase: 2023,
@@ -190,7 +180,6 @@ const seedProducts: SeedProduct[] = [
     quantity: 4,
     categorySlug: 'electronics',
     sellerEmail: 'seller1@revibe.dev',
-    isNegotiable: false,
     brand: 'Sony',
     model: 'WH-1000XM4',
     yearOfPurchase: 2024,
@@ -205,7 +194,6 @@ const seedProducts: SeedProduct[] = [
     quantity: 3,
     categorySlug: 'fashion',
     sellerEmail: 'seller2@revibe.dev',
-    isNegotiable: true,
     brand: 'Nike',
     model: 'Pegasus',
     yearOfPurchase: 2024,
@@ -220,7 +208,6 @@ const seedProducts: SeedProduct[] = [
     quantity: 2,
     categorySlug: 'fashion',
     sellerEmail: 'seller2@revibe.dev',
-    isNegotiable: false,
     brand: 'Generic',
     yearOfPurchase: 2024,
     reasonForSelling: 'Changing style',
@@ -234,7 +221,6 @@ const seedProducts: SeedProduct[] = [
     quantity: 1,
     categorySlug: 'home-living',
     sellerEmail: 'seller3@revibe.dev',
-    isNegotiable: true,
     brand: 'HomeCraft',
     reasonForSelling: 'Moving to a smaller apartment',
     imageUrls: [
@@ -250,7 +236,6 @@ const seedProducts: SeedProduct[] = [
     quantity: 5,
     categorySlug: 'home-living',
     sellerEmail: 'seller3@revibe.dev',
-    isNegotiable: false,
     brand: 'Lumio',
     reasonForSelling: 'Overstock from cafe renovation',
     imageUrls: ['https://picsum.photos/id/96/1200/900'],
@@ -263,7 +248,6 @@ const seedProducts: SeedProduct[] = [
     quantity: 3,
     categorySlug: 'sports',
     sellerEmail: 'seller2@revibe.dev',
-    isNegotiable: true,
     brand: 'Giro',
     yearOfPurchase: 2023,
     reasonForSelling: 'Stopped cycling',
@@ -277,7 +261,6 @@ const seedProducts: SeedProduct[] = [
     quantity: 8,
     categorySlug: 'sports',
     sellerEmail: 'seller2@revibe.dev',
-    isNegotiable: false,
     brand: 'Manduka',
     reasonForSelling: 'Studio stock rotation',
     imageUrls: ['https://picsum.photos/id/433/1200/900'],
@@ -290,7 +273,6 @@ const seedProducts: SeedProduct[] = [
     quantity: 4,
     categorySlug: 'books',
     sellerEmail: 'seller1@revibe.dev',
-    isNegotiable: true,
     brand: 'Prentice Hall',
     yearOfPurchase: 2022,
     reasonForSelling: 'Finished reading',
@@ -304,7 +286,6 @@ const seedProducts: SeedProduct[] = [
     quantity: 6,
     categorySlug: 'books',
     sellerEmail: 'seller1@revibe.dev',
-    isNegotiable: true,
     brand: 'Academic',
     reasonForSelling: 'Graduated',
     imageUrls: ['https://picsum.photos/id/28/1200/900'],
@@ -317,7 +298,6 @@ const seedProducts: SeedProduct[] = [
     quantity: 1,
     categorySlug: 'collectibles',
     sellerEmail: 'seller3@revibe.dev',
-    isNegotiable: true,
     brand: 'Mixed',
     reasonForSelling: 'Downsizing collection',
     imageUrls: ['https://picsum.photos/id/39/1200/900'],
@@ -330,7 +310,6 @@ const seedProducts: SeedProduct[] = [
     quantity: 2,
     categorySlug: 'collectibles',
     sellerEmail: 'seller3@revibe.dev',
-    isNegotiable: true,
     brand: 'Canon',
     model: 'AE-1',
     yearOfPurchase: 2021,
@@ -378,9 +357,6 @@ async function uploadOrUseSourceUrl(
     return {
       url: result.secure_url,
       publicId: result.public_id,
-      width: result.width,
-      height: result.height,
-      format: result.format,
     };
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Unknown error';
@@ -446,7 +422,6 @@ async function seedCategoriesAndGetMap(): Promise<Map<string, Category>> {
       category = categoryRepository.create(categorySeed);
     } else {
       category.name = categorySeed.name;
-      category.description = categorySeed.description;
     }
 
     const saved = await categoryRepository.save(category);
@@ -454,6 +429,18 @@ async function seedCategoriesAndGetMap(): Promise<Map<string, Category>> {
   }
 
   return categoriesBySlug;
+}
+
+function seedDescription(seed: SeedProduct): string {
+  return `${seed.description}\n\nReason for selling: ${seed.reasonForSelling}`;
+}
+
+// The specs table on the listing page, or null when a seed has none
+function seedSpecs(seed: SeedProduct): Record<string, string> | null {
+  const specs: Record<string, string> = {};
+  if (seed.model) specs['Model'] = seed.model;
+  if (seed.yearOfPurchase) specs['Year bought'] = String(seed.yearOfPurchase);
+  return Object.keys(specs).length ? specs : null;
 }
 
 async function seedProductsWithImages(
@@ -485,43 +472,25 @@ async function seedProductsWithImages(
     if (!product) {
       product = productRepository.create({
         title: productSeed.title,
-        description: productSeed.description,
+        description: seedDescription(productSeed),
         price: productSeed.price,
         condition: productSeed.condition,
         status: ProductStatus.ACTIVE,
         quantity: productSeed.quantity,
         sellerId: seller.id,
         categoryId: category.id,
-        isNegotiable: productSeed.isNegotiable,
-        isAvailable: true,
         brand: productSeed.brand,
-        model: productSeed.model,
-        yearOfPurchase: productSeed.yearOfPurchase,
-        reasonForSelling: productSeed.reasonForSelling,
-        attributes: {
-          seeded: true,
-          seededAt: new Date().toISOString(),
-        },
+        attributes: seedSpecs(productSeed),
       });
     } else {
-      product.description = productSeed.description;
+      product.description = seedDescription(productSeed);
       product.price = productSeed.price;
       product.condition = productSeed.condition;
       product.status = ProductStatus.ACTIVE;
       product.quantity = productSeed.quantity;
       product.categoryId = category.id;
-      product.isNegotiable = productSeed.isNegotiable;
-      product.isAvailable = true;
       product.brand = productSeed.brand;
-      product.model = productSeed.model || product.model;
-      product.yearOfPurchase =
-        productSeed.yearOfPurchase || product.yearOfPurchase;
-      product.reasonForSelling = productSeed.reasonForSelling;
-      product.attributes = {
-        ...(product.attributes || {}),
-        seeded: true,
-        seededAt: new Date().toISOString(),
-      };
+      product.attributes = seedSpecs(productSeed);
     }
 
     const savedProduct = await productRepository.save(product);
@@ -541,15 +510,8 @@ async function seedProductsWithImages(
         imageRepository.create({
           url: uploaded.url,
           publicId: uploaded.publicId,
-          alt: `${savedProduct.title} image ${index + 1}`,
           isMain: index === 0,
           order: index,
-          width: uploaded.width,
-          height: uploaded.height,
-          format: uploaded.format,
-          type: ImageType.PRODUCT,
-          entityId: savedProduct.id,
-          entityType: 'product',
           productId: savedProduct.id,
         }),
       );
