@@ -7,6 +7,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
 import { IsNull, LessThan, QueryFailedError, Repository } from 'typeorm';
+import { CloudinaryService } from '../cloudinary/cloudinary.service';
 import { UpdateMeDto } from './dto/update-me.dto';
 import { User } from './entities/user/user.entity';
 import { normalizeEmail } from './normalize-email';
@@ -18,6 +19,7 @@ export class UsersService {
   constructor(
     @InjectRepository(User)
     private userRepository: Repository<User>,
+    private readonly cloudinaryService: CloudinaryService,
   ) {}
 
   // Signing up only reserves the address: the account stays pending (no
@@ -107,8 +109,6 @@ export class UsersService {
     if (updateMeDto.name !== undefined) updatePayload.name = updateMeDto.name;
     if (updateMeDto.phone !== undefined)
       updatePayload.phone = updateMeDto.phone;
-    if (updateMeDto.avatarUrl !== undefined)
-      updatePayload.avatarUrl = updateMeDto.avatarUrl;
     if (updateMeDto.address !== undefined) {
       updatePayload.address = updateMeDto.address;
     }
@@ -119,6 +119,45 @@ export class UsersService {
 
     // Same shape as GET /users/me, pending email included, so the client
     // can replace its copy of the profile with this
+    return this.getMe(userId);
+  }
+
+  // Every upload overwrites the user's one Cloudinary asset, so a new photo
+  // leaves nothing behind and no public id needs storing. The version in the
+  // returned URL changes each time, which is what makes browsers load it.
+  async updateAvatar(
+    userId: string,
+    file: Express.Multer.File,
+  ): Promise<SafeUser> {
+    const upload = await this.cloudinaryService
+      .uploadImage(file, {
+        folder: 'avatars',
+        public_id: userId,
+        overwrite: true,
+        invalidate: true,
+        resource_type: 'image',
+        // The controller's type check trusts what the client declared; this
+        // is checked against the file itself, and keeps out SVG
+        allowed_formats: ['jpg', 'png', 'webp'],
+        // Avatars are public, and a phone photo's metadata can hold where it
+        // was taken, so what gets stored is a stripped square copy
+        transformation: {
+          width: 512,
+          height: 512,
+          crop: 'fill',
+          gravity: 'auto',
+          flags: 'force_strip',
+        },
+      })
+      .catch(() => {
+        // uploadImage has logged the reason. Its message isn't shown because
+        // it can carry connection details.
+        throw new BadRequestException(
+          'That photo could not be uploaded. Try again or choose a different image.',
+        );
+      });
+
+    await this.userRepository.update(userId, { avatarUrl: upload.secure_url });
     return this.getMe(userId);
   }
 
