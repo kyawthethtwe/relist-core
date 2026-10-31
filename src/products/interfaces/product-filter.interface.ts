@@ -27,8 +27,8 @@ export interface ProductFilterOptions {
   limit?: number;
   search?: string;
   categoryId?: string;
-  categorySlug?: string;
-  condition?: ProductCondition;
+  categorySlug?: string[];
+  condition?: ProductCondition[];
   minPrice?: number;
   maxPrice?: number;
   location?: string;
@@ -47,4 +47,22 @@ export interface ProductListResponse {
   total: number;
   page: number;
   totalPages: number;
+}
+
+export type ProductFacetFilters = Pick<
+  ProductFilterOptions,
+  'search' | 'categorySlug' | 'condition' | 'minPrice' | 'maxPrice'
+>;
+
+// Response of GET /products/facets. A category or condition with no listings
+// is left out rather than sent with a count of 0.
+export interface ProductFacets {
+  price: {
+    // null when nothing matches
+    min: number | null;
+    max: number | null;
+    ranges: { min?: number; max?: number; count: number }[];
+  };
+  categories: { slug: string; count: number }[];
+  conditions: { value: ProductCondition; count: number }[];
 }

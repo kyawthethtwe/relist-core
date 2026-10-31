@@ -7,18 +7,30 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Brackets, EntityManager, In, Repository } from 'typeorm';
+import {
+  Brackets,
+  EntityManager,
+  In,
+  Repository,
+  SelectQueryBuilder,
+} from 'typeorm';
 import { CategoryService } from '../category/category.service';
 import { ImagesService } from '../images/images.service';
 import { CreateProductDto } from './dto/create-product.dto';
 import { ProductQueryDto } from './dto/product-query.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { User, UserRole } from '../users/entities/user/user.entity';
-import { Product, ProductStatus } from './entities/product.entity';
+import {
+  Product,
+  ProductCondition,
+  ProductStatus,
+} from './entities/product.entity';
 import { TransactionItem } from '../transaction/entities/transaction-item.entity';
 import { UserFavorite } from './entities/user-favorite.entity';
 import {
   FavoriteResult,
+  ProductFacetFilters,
+  ProductFacets,
   ProductFilterOptions,
   ProductListResponse,
   ProductViewer,
@@ -36,6 +48,15 @@ const PUBLIC_PRODUCT_STATUSES: readonly ProductStatus[] = [
   ProductStatus.ACTIVE,
   ProductStatus.RESERVED,
   ProductStatus.SOLD,
+];
+
+// The filter panel's quick price ranges, in baht. Both ends are inclusive, like
+// minPrice and maxPrice, so a range maps straight onto those two filters.
+const PRICE_RANGES: readonly { min?: number; max?: number }[] = [
+  { max: 1000 },
+  { min: 1000, max: 5000 },
+  { min: 5000, max: 20000 },
+  { min: 20000 },
 ];
 
 @Injectable()
@@ -147,11 +168,10 @@ export class ProductsService {
     return savedProduct;
   }
 
-  // Find all products with filtering and pagination
-  async findAll(options?: ProductFilterOptions): Promise<ProductListResponse> {
-    const {
-      page = 1,
-      limit = 20,
+  // The filters a list and its facets share. `category` must be joined.
+  private applyFilters(
+    query: SelectQueryBuilder<Product>,
+    {
       search,
       categoryId,
       categorySlug,
@@ -160,6 +180,56 @@ export class ProductsService {
       maxPrice,
       location,
       sellerId,
+    }: ProductFilterOptions,
+  ): SelectQueryBuilder<Product> {
+    if (search?.trim()) {
+      const searchPattern = `%${search.trim()}%`;
+
+      query.andWhere(
+        new Brackets((qb) => {
+          qb.where('product.title ILIKE :searchPattern', {
+            searchPattern,
+          })
+            .orWhere('product.description ILIKE :searchPattern', {
+              searchPattern,
+            })
+            .orWhere('product.brand ILIKE :searchPattern', { searchPattern })
+            .orWhere('category.name ILIKE :searchPattern', { searchPattern });
+        }),
+      );
+    }
+    if (categoryId) {
+      query.andWhere('product.categoryId = :categoryId', { categoryId });
+    }
+    if (categorySlug?.length) {
+      query.andWhere('category.slug IN (:...categorySlug)', { categorySlug });
+    }
+    if (condition?.length) {
+      query.andWhere('product.condition IN (:...condition)', { condition });
+    }
+    if (sellerId) {
+      query.andWhere('product.sellerId = :sellerId', { sellerId });
+    }
+    if (location) {
+      query.andWhere('product.location ILIKE :location', {
+        location: `%${location}%`,
+      });
+    }
+    if (minPrice !== undefined) {
+      query.andWhere('product.price >= :minPrice', { minPrice });
+    }
+    if (maxPrice !== undefined) {
+      query.andWhere('product.price <= :maxPrice', { maxPrice });
+    }
+    return query;
+  }
+
+  // Find all products with filtering and pagination
+  async findAll(options?: ProductFilterOptions): Promise<ProductListResponse> {
+    const {
+      page = 1,
+      limit = 20,
+      search,
       status = ProductStatus.ACTIVE,
       sortBy = 'createdAt',
       sortOrder = 'DESC',
@@ -178,64 +248,23 @@ export class ProductsService {
       .where('product.status = :status', { status })
       .andWhere('product.quantity > 0');
 
-    // Add filters
-    if (search?.trim()) {
-      const normalizedSearch = search.trim();
-      const searchPattern = `%${normalizedSearch}%`;
+    this.applyFilters(query, options ?? {});
 
-      query.andWhere(
-        new Brackets((qb) => {
-          qb.where('product.title ILIKE :searchPattern', {
-            searchPattern,
-          })
-            .orWhere('product.description ILIKE :searchPattern', {
-              searchPattern,
-            })
-            .orWhere('product.brand ILIKE :searchPattern', { searchPattern })
-            .orWhere('category.name ILIKE :searchPattern', { searchPattern });
-        }),
+    if (search?.trim() && sortBy === 'relevance') {
+      // :searchPattern comes from the search filter
+      query.addSelect(
+        `
+        CASE
+          WHEN product.title ILIKE :titlePrefix THEN 4
+          WHEN category.name ILIKE :titlePrefix THEN 3
+          WHEN product.brand ILIKE :titlePrefix THEN 2
+          WHEN product.description ILIKE :searchPattern THEN 1
+          ELSE 0
+        END
+      `,
+        'relevance_score',
       );
-
-      if (sortBy === 'relevance') {
-        query.addSelect(
-          `
-          CASE
-            WHEN product.title ILIKE :titlePrefix THEN 4
-            WHEN category.name ILIKE :titlePrefix THEN 3
-            WHEN product.brand ILIKE :titlePrefix THEN 2
-            WHEN product.description ILIKE :searchPattern THEN 1
-            ELSE 0
-          END
-        `,
-          'relevance_score',
-        );
-        query.setParameter('titlePrefix', `${normalizedSearch}%`);
-      }
-    }
-    if (categoryId) {
-      query.andWhere('product.categoryId = :categoryId', { categoryId });
-    }
-    if (categorySlug) {
-      query.andWhere('category.slug = :categorySlug', { categorySlug });
-    }
-    if (condition) {
-      query.andWhere('product.condition = :condition', { condition });
-    }
-    if (sellerId) {
-      query.andWhere('product.sellerId = :sellerId', { sellerId });
-    }
-    if (location) {
-      query.andWhere('product.location ILIKE :location', {
-        location: `%${location}%`,
-      });
-    }
-    if (minPrice !== undefined || maxPrice !== undefined) {
-      if (minPrice !== undefined) {
-        query.andWhere('product.price >= :minPrice', { minPrice });
-      }
-      if (maxPrice !== undefined) {
-        query.andWhere('product.price <= :maxPrice', { maxPrice });
-      }
+      query.setParameter('titlePrefix', `${search.trim()}%`);
     }
 
     // Handle favorites filtering
@@ -281,6 +310,85 @@ export class ProductsService {
       page,
       totalPages: Math.ceil(total / limit),
     };
+  }
+
+  // The numbers behind the filter panel. Each group ignores its own filter, so
+  // ticking Fashion doesn't zero the other categories and the price bounds
+  // stay the real ones while a price is set.
+  async getFacets(filters: ProductFacetFilters): Promise<ProductFacets> {
+    const [price, categories, conditions] = await Promise.all([
+      this.getPriceFacet({
+        ...filters,
+        minPrice: undefined,
+        maxPrice: undefined,
+      }),
+      this.getCategoryFacet({ ...filters, categorySlug: undefined }),
+      this.getConditionFacet({ ...filters, condition: undefined }),
+    ]);
+
+    return { price, categories, conditions };
+  }
+
+  private buyableListings(filters: ProductFacetFilters) {
+    const query = this.productRepository
+      .createQueryBuilder('product')
+      .leftJoin('product.category', 'category')
+      .where('product.status = :status', { status: ProductStatus.ACTIVE })
+      .andWhere('product.quantity > 0');
+    return this.applyFilters(query, filters);
+  }
+
+  private async getPriceFacet(
+    filters: ProductFacetFilters,
+  ): Promise<ProductFacets['price']> {
+    const query = this.buyableListings(filters)
+      .select('MIN(product.price)', 'min')
+      .addSelect('MAX(product.price)', 'max');
+
+    PRICE_RANGES.forEach(({ min, max }, index) => {
+      const inRange = [
+        min !== undefined && `product.price >= ${min}`,
+        max !== undefined && `product.price <= ${max}`,
+      ]
+        .filter(Boolean)
+        .join(' AND ');
+      query.addSelect(`COUNT(*) FILTER (WHERE ${inRange})`, `range${index}`);
+    });
+
+    const row = await query.getRawOne<Record<string, string | null>>();
+
+    return {
+      min: row?.min ? Number(row.min) : null,
+      max: row?.max ? Number(row.max) : null,
+      ranges: PRICE_RANGES.map((range, index) => ({
+        ...range,
+        count: Number(row?.[`range${index}`] ?? 0),
+      })),
+    };
+  }
+
+  private async getCategoryFacet(
+    filters: ProductFacetFilters,
+  ): Promise<ProductFacets['categories']> {
+    const rows = await this.buyableListings(filters)
+      .select('category.slug', 'slug')
+      .addSelect('COUNT(*)', 'count')
+      .groupBy('category.slug')
+      .getRawMany<{ slug: string; count: string }>();
+
+    return rows.map(({ slug, count }) => ({ slug, count: Number(count) }));
+  }
+
+  private async getConditionFacet(
+    filters: ProductFacetFilters,
+  ): Promise<ProductFacets['conditions']> {
+    const rows = await this.buyableListings(filters)
+      .select('product.condition', 'value')
+      .addSelect('COUNT(*)', 'count')
+      .groupBy('product.condition')
+      .getRawMany<{ value: ProductCondition; count: string }>();
+
+    return rows.map(({ value, count }) => ({ value, count: Number(count) }));
   }
 
   // GET /products/:id, for anyone. Always read from the database so the

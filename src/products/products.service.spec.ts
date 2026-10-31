@@ -405,6 +405,139 @@ describe('ProductsService', () => {
         expect.objectContaining({ isFavorited: true, images: [cover] }),
       );
     });
+
+    it('filters by several categories and conditions at once', async () => {
+      const qb = createQueryBuilderMock([], 0);
+      productRepository.createQueryBuilder?.mockReturnValue(qb);
+
+      await service.findAll({
+        categorySlug: ['fashion', 'books'],
+        condition: [ProductCondition.NEW, ProductCondition.GOOD],
+      });
+
+      expect(qb.andWhere).toHaveBeenCalledWith(
+        'category.slug IN (:...categorySlug)',
+        { categorySlug: ['fashion', 'books'] },
+      );
+      expect(qb.andWhere).toHaveBeenCalledWith(
+        'product.condition IN (:...condition)',
+        { condition: [ProductCondition.NEW, ProductCondition.GOOD] },
+      );
+    });
+
+    it('skips empty category and condition lists', async () => {
+      const qb = createQueryBuilderMock([], 0);
+      productRepository.createQueryBuilder?.mockReturnValue(qb);
+
+      await service.findAll({ categorySlug: [], condition: [] });
+
+      expect(qb.andWhere).toHaveBeenCalledTimes(1);
+      expect(qb.andWhere).toHaveBeenCalledWith('product.quantity > 0');
+    });
+  });
+
+  describe('getFacets', () => {
+    const facetQueryBuilder = (raw: unknown) => ({
+      leftJoin: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      select: jest.fn().mockReturnThis(),
+      addSelect: jest.fn().mockReturnThis(),
+      groupBy: jest.fn().mockReturnThis(),
+      getRawOne: jest.fn().mockResolvedValue(raw),
+      getRawMany: jest.fn().mockResolvedValue(raw),
+    });
+    const filtersOn = (qb: ReturnType<typeof facetQueryBuilder>) =>
+      qb.andWhere.mock.calls.map(([sql]: [string]) => sql);
+
+    it('counts each group without its own filter', async () => {
+      const priceQb = facetQueryBuilder({
+        min: '200',
+        max: '16900',
+        range0: '4',
+        range1: '5',
+        range2: '3',
+        range3: '0',
+      });
+      const categoryQb = facetQueryBuilder([{ slug: 'fashion', count: '2' }]);
+      const conditionQb = facetQueryBuilder([{ value: 'good', count: '7' }]);
+      productRepository.createQueryBuilder
+        ?.mockReturnValueOnce(priceQb)
+        .mockReturnValueOnce(categoryQb)
+        .mockReturnValueOnce(conditionQb);
+
+      const result = await service.getFacets({
+        categorySlug: ['fashion'],
+        condition: [ProductCondition.GOOD],
+        minPrice: 100,
+        maxPrice: 500,
+      });
+
+      expect(result).toEqual({
+        price: {
+          min: 200,
+          max: 16900,
+          ranges: [
+            { max: 1000, count: 4 },
+            { min: 1000, max: 5000, count: 5 },
+            { min: 5000, max: 20000, count: 3 },
+            { min: 20000, count: 0 },
+          ],
+        },
+        categories: [{ slug: 'fashion', count: 2 }],
+        conditions: [{ value: 'good', count: 7 }],
+      });
+
+      const quantity = 'product.quantity > 0';
+      const category = 'category.slug IN (:...categorySlug)';
+      const condition = 'product.condition IN (:...condition)';
+      const minPrice = 'product.price >= :minPrice';
+      const maxPrice = 'product.price <= :maxPrice';
+      expect(filtersOn(priceQb)).toEqual([quantity, category, condition]);
+      expect(filtersOn(categoryQb)).toEqual([
+        quantity,
+        condition,
+        minPrice,
+        maxPrice,
+      ]);
+      expect(filtersOn(conditionQb)).toEqual([
+        quantity,
+        category,
+        minPrice,
+        maxPrice,
+      ]);
+    });
+
+    it('only counts listings a buyer can get', async () => {
+      const qb = facetQueryBuilder([]);
+      productRepository.createQueryBuilder?.mockReturnValue(qb);
+
+      await service.getFacets({});
+
+      expect(qb.where).toHaveBeenCalledWith('product.status = :status', {
+        status: ProductStatus.ACTIVE,
+      });
+      expect(qb.andWhere).toHaveBeenCalledWith('product.quantity > 0');
+    });
+
+    it('has no price bounds when nothing matches', async () => {
+      const priceQb = facetQueryBuilder({
+        min: null,
+        max: null,
+        range0: '0',
+        range1: '0',
+        range2: '0',
+        range3: '0',
+      });
+      productRepository.createQueryBuilder
+        ?.mockReturnValueOnce(priceQb)
+        .mockReturnValue(facetQueryBuilder([]));
+
+      const { price } = await service.getFacets({ search: 'nothing' });
+
+      expect(price.min).toBeNull();
+      expect(price.max).toBeNull();
+    });
   });
 
   describe('findOne', () => {

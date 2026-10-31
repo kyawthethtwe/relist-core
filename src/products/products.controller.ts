@@ -27,7 +27,10 @@ import { Request } from 'express';
 import { OptionalJwtAuthGuard } from 'src/auth/guards/optional-jwt-auth.guard';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CreateProductDto } from './dto/create-product.dto';
-import { ProductQueryDto } from './dto/product-query.dto';
+import {
+  ProductFacetsQueryDto,
+  ProductQueryDto,
+} from './dto/product-query.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { ProductStatus } from './entities/product.entity';
 import { ProductsService } from './products.service';
@@ -93,6 +96,18 @@ export class ProductsController {
       options.userId = req.user.id;
     }
     return this.productsService.findAll(options);
+  }
+
+  // Counts and price bounds for the listings page's filter panel
+  @Public()
+  @Get('facets')
+  @ApiOperation({ summary: 'Get filter counts and price bounds' })
+  @ApiResponse({
+    status: 200,
+    description: 'Facets retrieved successfully',
+  })
+  async getFacets(@Query(ValidationPipe) queryDto: ProductFacetsQueryDto) {
+    return this.productsService.getFacets(queryDto);
   }
 
   // Get featured products
