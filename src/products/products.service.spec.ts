@@ -1127,6 +1127,19 @@ describe('ProductsService', () => {
       );
     });
 
+    it("refuses the seller's own listing and writes nothing", async () => {
+      productRepository.findOne?.mockResolvedValue(
+        makeProduct({ sellerId: 'seller-1' }),
+      );
+
+      await expect(
+        service.addFavorite('seller-1', 'product-1'),
+      ).rejects.toThrow(
+        new BadRequestException("You can't save your own listing"),
+      );
+      expect(entityManager.qb.execute).not.toHaveBeenCalled();
+    });
+
     it("returns 404 for someone else's hidden listing", async () => {
       productRepository.findOne?.mockResolvedValue(
         makeProduct({ status: ProductStatus.HIDDEN, sellerId: 'seller-1' }),

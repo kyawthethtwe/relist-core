@@ -506,6 +506,12 @@ export class ProductsService {
       throw new NotFoundException(`Product with ID ${productId} not found`);
     }
 
+    // A seller's save would only inflate the count buyers see. Removing one
+    // stays allowed, so an old save never gets stuck on a wishlist.
+    if (product.sellerId === userId) {
+      throw new BadRequestException("You can't save your own listing");
+    }
+
     // One transaction, so the row and the counter never disagree
     const { added, favoriteCount } =
       await this.productRepository.manager.transaction(async (manager) => {
