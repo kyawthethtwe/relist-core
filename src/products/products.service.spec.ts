@@ -315,7 +315,7 @@ describe('ProductsService', () => {
       );
     });
 
-    it('does not fail create when image upload fails', async () => {
+    it('removes the listing and fails create when image upload fails', async () => {
       const files = [{ originalname: 'a.jpg' }] as Express.Multer.File[];
       const product = makeProduct({ sellerId: 'seller-1' });
       categoryService.findOne.mockResolvedValue({ id: 'category-1' });
@@ -327,7 +327,11 @@ describe('ProductsService', () => {
 
       await expect(
         service.create(createDto, 'seller-1', files),
-      ).resolves.toEqual(product);
+      ).rejects.toThrow(
+        new BadRequestException('Failed to upload product images'),
+      );
+      expect(productRepository.delete).toHaveBeenCalledWith(product.id);
+      expect(cacheService.invalidateProductCache).not.toHaveBeenCalled();
     });
   });
 

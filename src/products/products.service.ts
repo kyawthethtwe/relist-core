@@ -130,6 +130,10 @@ export class ProductsService {
         );
       } catch (error) {
         console.error('Error uploading images:', error);
+        // Swallowing this published a listing with no photos and told the
+        // seller it worked. Take it back down so they can publish again.
+        await this.productRepository.delete(savedProduct.id);
+        throw new BadRequestException('Failed to upload product images');
       }
     }
 
