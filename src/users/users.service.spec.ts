@@ -7,6 +7,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
 import { IsNull, LessThan, QueryFailedError, Repository } from 'typeorm';
+import { CloudinaryService } from '../cloudinary/cloudinary.service';
 import { AuthProvider, User, UserRole } from './entities/user/user.entity';
 import { UsersService } from './users.service';
 
@@ -59,6 +60,7 @@ const uniqueViolation = () =>
 describe('UsersService', () => {
   let service: UsersService;
   let userRepository: MockedRepository<User>;
+  let cloudinaryService: { uploadImage: jest.Mock };
 
   beforeEach(async () => {
     userRepository = {
@@ -70,6 +72,7 @@ describe('UsersService', () => {
       delete: jest.fn(),
       createQueryBuilder: jest.fn(),
     };
+    cloudinaryService = { uploadImage: jest.fn() };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -77,6 +80,10 @@ describe('UsersService', () => {
         {
           provide: getRepositoryToken(User),
           useValue: userRepository,
+        },
+        {
+          provide: CloudinaryService,
+          useValue: cloudinaryService,
         },
       ],
     }).compile();
@@ -297,7 +304,6 @@ describe('UsersService', () => {
       const updated = makeUser({
         name: 'Updated User',
         phone: '+669999999',
-        avatarUrl: 'https://example.com/new-avatar.jpg',
         address: {
           street: '456 New St',
           city: 'Yangon',
@@ -321,20 +327,85 @@ describe('UsersService', () => {
         // Echoing the current address back is fine; it is never written
         email: ' USER@test.com',
         phone: updated.phone,
-        avatarUrl: updated.avatarUrl,
         address: updated.address,
       });
 
       expect(userRepository.update).toHaveBeenCalledWith(user.id, {
         name: updated.name,
         phone: updated.phone,
-        avatarUrl: updated.avatarUrl,
         address: updated.address,
       });
       expect((result as Record<string, unknown>).password).toBeUndefined();
       expect(result.name).toBe(updated.name);
-      expect(result.avatarUrl).toBe(updated.avatarUrl);
       expect(result.pendingEmail).toBe('next@test.com');
+    });
+
+    describe('updateAvatar', () => {
+      const file = { buffer: Buffer.from('photo') } as Express.Multer.File;
+      const newUrl =
+        'https://res.cloudinary.com/test/image/upload/v2/avatars/user-1.jpg';
+
+      it('stores the uploaded URL and returns the re-read profile', async () => {
+        cloudinaryService.uploadImage.mockResolvedValue({
+          secure_url: newUrl,
+        });
+        userRepository.createQueryBuilder?.mockReturnValue(
+          makeQueryBuilder(
+            makeUser({ avatarUrl: newUrl, pendingEmail: 'next@test.com' }),
+          ),
+        );
+
+        const result = await service.updateAvatar('user-1', file);
+
+        expect(userRepository.update).toHaveBeenCalledWith('user-1', {
+          avatarUrl: newUrl,
+        });
+        expect((result as Record<string, unknown>).password).toBeUndefined();
+        expect(result.avatarUrl).toBe(newUrl);
+        expect(result.pendingEmail).toBe('next@test.com');
+      });
+
+      // A fixed public id is why a new photo leaves no orphan behind
+      it('overwrites the user asset, keeping out other formats and metadata', async () => {
+        cloudinaryService.uploadImage.mockResolvedValue({
+          secure_url: newUrl,
+        });
+        userRepository.createQueryBuilder?.mockReturnValue(
+          makeQueryBuilder(makeUser({ avatarUrl: newUrl })),
+        );
+
+        await service.updateAvatar('user-1', file);
+
+        expect(cloudinaryService.uploadImage).toHaveBeenCalledWith(
+          file,
+          expect.objectContaining({
+            folder: 'avatars',
+            public_id: 'user-1',
+            overwrite: true,
+            invalidate: true,
+            resource_type: 'image',
+            allowed_formats: ['jpg', 'png', 'webp'],
+            transformation: expect.objectContaining({
+              flags: 'force_strip',
+            }) as unknown,
+          }),
+        );
+      });
+
+      it('keeps the current photo and hides the reason when the upload fails', async () => {
+        cloudinaryService.uploadImage.mockRejectedValue(
+          new BadRequestException(
+            'Error uploading image: connect ECONNREFUSED 10.0.0.1:443',
+          ),
+        );
+
+        await expect(service.updateAvatar('user-1', file)).rejects.toThrow(
+          new BadRequestException(
+            'That photo could not be uploaded. Try again or choose a different image.',
+          ),
+        );
+        expect(userRepository.update).not.toHaveBeenCalled();
+      });
     });
 
     // Changing the address needs the password and the new inbox

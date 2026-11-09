@@ -5,7 +5,6 @@ import {
   IsObject,
   IsOptional,
   IsString,
-  IsUrl,
   MaxLength,
   MinLength,
   ValidateNested,
@@ -65,11 +64,6 @@ export class UpdateMeDto {
   @IsString()
   @MaxLength(32)
   phone?: string;
-
-  @ApiPropertyOptional({ example: 'https://example.com/avatar.jpg' })
-  @IsOptional()
-  @IsUrl()
-  avatarUrl?: string;
 
   @ApiPropertyOptional({ type: UserAddressDto })
   @IsOptional()
